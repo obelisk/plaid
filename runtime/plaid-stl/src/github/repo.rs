@@ -516,7 +516,7 @@ pub struct UpdateRepoInvitationParams {
     pub repo: String,
     /// The unique identifier of the invitation to update.
     pub invitation_id: u64,
-    /// The permissions to grant to the invitee.
+    /// The permissions to grant to the invitee. Can be one of `read`, `write`, `maintain`, `triage`, `moderate`, or `admin`.
     pub permissions: String,
 }
 

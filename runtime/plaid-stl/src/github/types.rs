@@ -422,12 +422,11 @@ pub struct RepositoryCollaborator {
 /// Note - We only deserialize the fields we care about.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RepositoryCollaboratorPermission {
-    /// The legacy base permission, such as "admin", "write", "read", or "none".
+    /// The legacy base permission, e.g. "admin" or "read".
     pub permission: String,
     /// The assigned role name, including custom organization roles.
     pub role_name: String,
-    /// The collaborator whose permission was requested.
-    /// This is `None` when GitHub does not return a user object.
+    /// The collaborator whose permission was requested, if GitHub returns one.
     pub user: Option<GitHubUser>,
 }
 
@@ -438,13 +437,10 @@ pub struct RepositoryInvitation {
     /// The unique identifier of the invitation.
     pub id: u64,
     /// The user being invited, if the invitation was sent to a GitHub account.
-    /// This is `None` for invitations sent to an email address that does not
-    /// (yet) belong to a GitHub account.
     pub invitee: Option<GitHubUser>,
-    /// GitHub returns one of read|write|admin|triage|moderate|maintain.
+    /// The permission associated with the invitation, e.g. "read" or "write".
     pub permissions: String,
-    /// Whether the invitation has expired.
-    /// This is `None` when GitHub omits the field, which it does not mark as required.
+    /// Whether the invitation has expired, if GitHub reports it.
     pub expired: Option<bool>,
     /// When the invitation was created, as an ISO 8601 timestamp.
     pub created_at: String,
