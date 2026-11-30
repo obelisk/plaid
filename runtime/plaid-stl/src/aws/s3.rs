@@ -6,6 +6,28 @@ use crate::PlaidFunctionError;
 
 const RETURN_BUFFER_SIZE: usize = 1024 * 4;
 
+/// Each byte of an object is serialized as a JSON number, which is at most three
+/// digits plus a separating comma.
+const JSON_BYTES_PER_OBJECT_BYTE: usize = 4;
+
+/// S3 ETags are at most 68 characters long. Single-part uploads produce a
+/// 32-character MD5, but multipart uploads produce longer ETags.
+const MAX_ETAG_LEN: usize = 68;
+
+/// S3 version IDs are at most 1024 characters long.
+const MAX_VERSION_ID_LEN: usize = 1024;
+
+/// Upper bound on the JSON envelope wrapping the object bytes in a
+/// [`GetObjectResponse::Object`], excluding the object array contents:
+///
+/// ```text
+/// {"Object":{"object":[...],"object_metadata":{"etag":"<etag>","version_id":"<version>"}}}
+/// ```
+///
+/// The fixed structure is 68 bytes, the ETag is quoted and the version ID is
+/// either `null` or quoted.
+const OBJECT_RESPONSE_ENVELOPE_MAX: usize = 68 + MAX_ETAG_LEN + (2 + MAX_VERSION_ID_LEN);
+
 /// Specifies how an object should be fetched from S3.
 pub enum ObjectFetchMode {
     /// Fetch a presigned URL that is valid for the specified number of seconds.
@@ -460,11 +482,17 @@ pub fn get_object(
         _ => {
             // We need to figure out how big our return buffer should be based on the response from get_object_attributes
             let attributes = get_object_attributes(bucket_id, object_key)?;
-            let Some(ret_buffer_size) = attributes.object_size else {
+            let Some(object_size) = attributes.object_size else {
                 return Err(PlaidFunctionError::InternalApiError);
             };
 
-            (None, (ret_buffer_size * 5) as usize) // Bump the return buffer to account for how it will be serialized
+            let object_size =
+                usize::try_from(object_size).map_err(|_| PlaidFunctionError::InternalApiError)?;
+
+            let return_buffer_size = object_response_buffer_size(object_size)
+                .ok_or(PlaidFunctionError::InternalApiError)?;
+
+            (None, return_buffer_size)
         }
     };
 
@@ -552,4 +580,14 @@ pub fn list_objects(
         Ok(x) => Ok(x),
         Err(_) => Err(PlaidFunctionError::InternalApiError),
     }
+}
+
+/// Computes the return buffer size needed to hold a serialized
+/// [`GetObjectResponse::Object`] for an object of `object_size` bytes.
+///
+/// Returns `None` if the size overflows `usize`.
+fn object_response_buffer_size(object_size: usize) -> Option<usize> {
+    object_size
+        .checked_mul(JSON_BYTES_PER_OBJECT_BYTE)?
+        .checked_add(OBJECT_RESPONSE_ENVELOPE_MAX)
 }
