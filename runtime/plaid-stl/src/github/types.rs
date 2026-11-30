@@ -436,16 +436,16 @@ pub struct RepositoryCollaboratorPermission {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RepositoryInvitation {
     /// The unique identifier of the invitation.
-    pub id: i64,
+    pub id: u64,
     /// The user being invited, if the invitation was sent to a GitHub account.
     /// This is `None` for invitations sent to an email address that does not
     /// (yet) belong to a GitHub account.
     pub invitee: Option<GitHubUser>,
     /// GitHub returns one of read|write|admin|triage|moderate|maintain.
     pub permissions: String,
-    /// Whether the invitation has expired. GitHub may omit this field.
-    #[serde(default)]
-    pub expired: bool,
+    /// Whether the invitation has expired.
+    /// This is `None` when GitHub omits the field, which it does not mark as required.
+    pub expired: Option<bool>,
     /// When the invitation was created, as an ISO 8601 timestamp.
     pub created_at: String,
 }

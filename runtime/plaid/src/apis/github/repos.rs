@@ -510,7 +510,7 @@ impl Github {
 
         let owner = self.validate_username(&request.params.owner)?;
         let repo = self.validate_repository_name(&request.params.repo)?;
-        let invitation_id = self.validate_pint(&request.params.invitation_id)?;
+        let invitation_id = request.params.invitation_id; // this is implicitly validated because it's a u64
         let permissions = request.params.permissions.as_str();
         // See https://docs.github.com/en/rest/collaborators/invitations?apiVersion=2026-03-10#update-a-repository-invitation
         // for the permissions accepted by this endpoint.
@@ -552,7 +552,7 @@ impl Github {
 
         let owner = self.validate_username(&request.params.owner)?;
         let repo = self.validate_repository_name(&request.params.repo)?;
-        let invitation_id = self.validate_pint(&request.params.invitation_id)?;
+        let invitation_id = request.params.invitation_id; // this is implicitly validated because it's a u64
 
         info!("Deleting invitation [{invitation_id}] for [{owner}/{repo}] on behalf of {module}");
         let address = format!("/repos/{owner}/{repo}/invitations/{invitation_id}");

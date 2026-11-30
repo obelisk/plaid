@@ -298,6 +298,13 @@ pub struct CheckRepoCollaboratorParams {
 
 /// Check whether a user is a collaborator on a repository.
 ///
+/// For organization-owned repositories, GitHub counts as collaborators not only outside
+/// collaborators, but also organization members with access through direct grants, team
+/// memberships or default organization permissions, as well as organization owners.
+///
+/// A `false` result can also mean the repository or user does not exist, or is not
+/// visible to the configured GitHub client.
+///
 /// See https://docs.github.com/en/rest/collaborators/collaborators?apiVersion=2026-03-10#check-if-a-user-is-a-repository-collaborator
 ///
 /// ## Arguments
@@ -309,9 +316,6 @@ pub struct CheckRepoCollaboratorParams {
 /// ## Returns
 /// * `Ok(true)` if the user is a collaborator, `Ok(false)` if they are not, or
 /// * `Err(PlaidFunctionError)` if the request fails.
-///
-/// A `false` result can also mean the repository or user does not exist, or is not
-/// visible to the configured GitHub client.
 pub fn check_repo_collaborator(
     client_id: impl Display,
     owner: impl Display,
@@ -511,7 +515,7 @@ pub struct UpdateRepoInvitationParams {
     /// The name of the repository without the .git extension. The name is not case sensitive.
     pub repo: String,
     /// The unique identifier of the invitation to update.
-    pub invitation_id: String,
+    pub invitation_id: u64,
     /// The permissions to grant to the invitee.
     pub permissions: String,
 }
@@ -534,7 +538,7 @@ pub fn update_repo_invitation(
     client_id: impl Display,
     owner: impl Display,
     repo: impl Display,
-    invitation_id: impl Display,
+    invitation_id: u64,
     permissions: impl Display,
 ) -> Result<RepositoryInvitation, PlaidFunctionError> {
     extern "C" {
@@ -544,7 +548,7 @@ pub fn update_repo_invitation(
     let params = UpdateRepoInvitationParams {
         owner: owner.to_string(),
         repo: repo.to_string(),
-        invitation_id: invitation_id.to_string(),
+        invitation_id,
         permissions: permissions.to_string(),
     };
 
@@ -588,7 +592,7 @@ pub struct DeleteRepoInvitationParams {
     /// The name of the repository without the .git extension. The name is not case sensitive.
     pub repo: String,
     /// The unique identifier of the invitation to delete.
-    pub invitation_id: String,
+    pub invitation_id: u64,
 }
 
 /// Delete a pending repository invitation.
@@ -608,7 +612,7 @@ pub fn delete_repo_invitation(
     client_id: impl Display,
     owner: impl Display,
     repo: impl Display,
-    invitation_id: impl Display,
+    invitation_id: u64,
 ) -> Result<(), PlaidFunctionError> {
     extern "C" {
         new_host_function!(github, delete_repo_invitation);
@@ -617,7 +621,7 @@ pub fn delete_repo_invitation(
     let params = DeleteRepoInvitationParams {
         owner: owner.to_string(),
         repo: repo.to_string(),
-        invitation_id: invitation_id.to_string(),
+        invitation_id,
     };
 
     let wrapper = GithubApiWrapper {
@@ -1166,4 +1170,97 @@ pub fn get_repo_name_from_repo_id(
     // This should be safe because unless the Plaid runtime is expressly trying
     // to mess with us, this came from a String in the API module.
     Ok(String::from_utf8(return_buffer).unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A trimmed-down but structurally faithful repository invitation, as returned by
+    /// GET /repos/{owner}/{repo}/invitations
+    const REPOSITORY_INVITATION: &str = r#"{
+        "id": 1,
+        "node_id": "MDEwOlJlcG9zaXRvcnkxMjk2MjY5",
+        "repository": { "id": 1296269, "name": "Hello-World", "full_name": "octocat/Hello-World" },
+        "invitee": { "login": "octocat", "id": 1, "type": "User", "site_admin": false },
+        "inviter": { "login": "octocat", "id": 1, "type": "User", "site_admin": false },
+        "permissions": "write",
+        "created_at": "2016-06-13T14:52:50-05:00",
+        "expired": false,
+        "url": "https://api.github.com/user/repository_invitations/1296269",
+        "html_url": "https://github.com/octocat/Hello-World/invitations"
+    }"#;
+
+    /// A trimmed-down but structurally faithful collaborator permission, as returned by
+    /// GET /repos/{owner}/{repo}/collaborators/{username}/permission
+    const COLLABORATOR_PERMISSION: &str = r#"{
+        "permission": "admin",
+        "role_name": "admin",
+        "user": {
+            "login": "octocat",
+            "id": 1,
+            "type": "User",
+            "site_admin": false,
+            "permissions": { "pull": true, "push": true, "admin": true },
+            "role_name": "admin"
+        }
+    }"#;
+
+    #[test]
+    fn deserializes_repository_invitation() {
+        let invitation: RepositoryInvitation = serde_json::from_str(REPOSITORY_INVITATION).unwrap();
+        assert_eq!(invitation.id, 1);
+        let invitee = invitation.invitee.as_ref().unwrap();
+        assert_eq!(invitee.login, "octocat");
+        assert_eq!(invitee.id, 1);
+        assert_eq!(invitation.permissions, "write");
+        assert_eq!(invitation.expired, Some(false));
+        assert_eq!(invitation.created_at, "2016-06-13T14:52:50-05:00");
+    }
+
+    #[test]
+    fn deserializes_repository_invitation_without_invitee() {
+        // Invitations sent to an email address with no GitHub account have a null invitee.
+        let json = REPOSITORY_INVITATION.replace(
+            r#""invitee": { "login": "octocat", "id": 1, "type": "User", "site_admin": false },"#,
+            r#""invitee": null,"#,
+        );
+        let invitation: RepositoryInvitation = serde_json::from_str(&json).unwrap();
+        assert!(invitation.invitee.is_none());
+    }
+
+    #[test]
+    fn deserializes_repository_invitation_without_expired() {
+        // GitHub does not mark `expired` as required, so it may be omitted.
+        let json = REPOSITORY_INVITATION.replace(r#""expired": false,"#, "");
+        let invitation: RepositoryInvitation = serde_json::from_str(&json).unwrap();
+        assert!(invitation.expired.is_none());
+    }
+
+    #[test]
+    fn deserializes_repository_invitation_list() {
+        // The runtime returns a bare JSON array of invitations.
+        let json = format!(r#"[{REPOSITORY_INVITATION}]"#);
+        let invitations: Vec<RepositoryInvitation> = serde_json::from_str(&json).unwrap();
+        assert_eq!(invitations.len(), 1);
+        assert_eq!(invitations[0].id, 1);
+    }
+
+    #[test]
+    fn deserializes_collaborator_permission() {
+        let permission: RepositoryCollaboratorPermission =
+            serde_json::from_str(COLLABORATOR_PERMISSION).unwrap();
+        assert_eq!(permission.permission, "admin");
+        assert_eq!(permission.role_name, "admin");
+        assert_eq!(permission.user.as_ref().unwrap().login, "octocat");
+    }
+
+    #[test]
+    fn deserializes_collaborator_permission_without_user() {
+        // GitHub marks `user` as nullable.
+        let json = r#"{ "permission": "none", "role_name": "none", "user": null }"#;
+        let permission: RepositoryCollaboratorPermission = serde_json::from_str(json).unwrap();
+        assert_eq!(permission.permission, "none");
+        assert!(permission.user.is_none());
+    }
 }
