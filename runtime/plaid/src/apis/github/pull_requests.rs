@@ -7,10 +7,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::Github;
-use crate::{
-    apis::{github::GitHubError, ApiError},
-    loader::PlaidModule,
-};
+use crate::{apis::ApiError, loader::PlaidModule};
 use std::sync::Arc;
 use url::form_urlencoded::Serializer;
 
@@ -52,10 +49,10 @@ impl Github {
         };
 
         match self
-            .make_generic_post_request(&request.client_id, address, body, module)
+            .make_generic_post_request(&request.client_id, address.clone(), body, module)
             .await
         {
-            Ok((status, Ok(_))) => {
+            Ok((status, Ok(body))) => {
                 if status == 201 {
                     Ok(true)
                 } else if status == 404 {
@@ -64,9 +61,7 @@ impl Github {
                     warn!("Some of the reviewers or teams are not collaborators on this repository. Context: [{owner}/{repo}/{pull_number}]. Users: [{}] and teams: [{}]", request.params.reviewers.join(", "), request.params.team_reviewers.join(", "));
                     Ok(false)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status(status, &address, &body))
                 }
             }
             Ok((_, Err(e))) => Err(e),
@@ -105,16 +100,14 @@ impl Github {
         };
 
         match self
-            .make_generic_post_request(&request.client_id, address, request_body, module)
+            .make_generic_post_request(&request.client_id, address.clone(), request_body, module)
             .await
         {
-            Ok((status, Ok(_))) => {
+            Ok((status, Ok(body))) => {
                 if status == 200 {
                     Ok(0)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status(status, &address, &body))
                 }
             }
             Ok((_, Err(e))) => Err(e),
@@ -152,16 +145,14 @@ impl Github {
         info!("Creating pull request in [{owner}/{repo}] on behalf of {module}");
 
         match self
-            .make_generic_post_request(&request.client_id, address, request_body, module)
+            .make_generic_post_request(&request.client_id, address.clone(), request_body, module)
             .await
         {
             Ok((status, Ok(body))) => {
                 if status == 201 {
                     Ok(body)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status(status, &address, &body))
                 }
             }
             Ok((_, Err(e))) => Err(e),
@@ -194,16 +185,14 @@ impl Github {
         let address = format!("/repos/{owner}/{repo}/pulls?{options}");
 
         match self
-            .make_generic_get_request(&request.client_id, address, module)
+            .make_generic_get_request(&request.client_id, address.clone(), module)
             .await
         {
             Ok((status, Ok(body))) => {
                 if status == 200 {
                     Ok(body)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status(status, &address, &body))
                 }
             }
             Ok((_, Err(e))) => Err(e),
@@ -235,16 +224,14 @@ impl Github {
         let body = json!({"labels": request.params.labels});
 
         match self
-            .make_generic_post_request(&request.client_id, address, body, module)
+            .make_generic_post_request(&request.client_id, address.clone(), body, module)
             .await
         {
-            Ok((status, Ok(_))) => {
+            Ok((status, Ok(body))) => {
                 if status == 200 {
                     Ok(0)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status(status, &address, &body))
                 }
             }
             Ok((_, Err(e))) => Err(e),
@@ -289,7 +276,7 @@ impl Github {
         };
 
         match self
-            .make_generic_put_request(&request.client_id, address, Some(&body), module)
+            .make_generic_put_request(&request.client_id, address.clone(), Some(&body), module)
             .await
         {
             Ok((status, Ok(data))) => {
@@ -299,9 +286,7 @@ impl Github {
                     // more flexible for future changes to the API.
                     Ok(data)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status(status, &address, &data))
                 }
             }
             Ok((_, Err(e))) => Err(e),
