@@ -1,10 +1,7 @@
 use std::sync::Arc;
 
 use super::Github;
-use crate::{
-    apis::{github::GitHubError, ApiError},
-    loader::PlaidModule,
-};
+use crate::{apis::ApiError, loader::PlaidModule};
 use plaid_stl::github::{GithubApiWrapper, RepositoryDispatchParams};
 use serde::Serialize;
 use serde_json::Value;
@@ -50,16 +47,14 @@ impl Github {
         };
 
         match self
-            .make_generic_post_request(request.client_id, address, &body, module)
+            .make_generic_post_request(request.client_id, address.clone(), &body, module)
             .await
         {
-            Ok((status, Ok(_))) => {
+            Ok((status, Ok(body))) => {
                 if status == 204 {
                     Ok(0)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status(status, &address, &body))
                 }
             }
             Ok((_, Err(e))) => Err(e),

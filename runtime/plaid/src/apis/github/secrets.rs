@@ -45,13 +45,12 @@ impl Github {
         address: impl Display,
         module: Arc<PlaidModule>,
     ) -> Result<(String, String), ApiError> {
+        let address = address.to_string();
         let (status, body) = self
-            .make_generic_get_request(client_id, address.to_string(), module.clone())
+            .make_generic_get_request(client_id, address.clone(), module.clone())
             .await?;
         if status != 200 {
-            return Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                status,
-            )));
+            return Err(Self::unexpected_status_from_result(status, &address, &body));
         };
         let res = serde_json::from_str::<Value>(&body?).map_err(|_| {
             ApiError::GitHubError(GitHubError::InvalidInput(
@@ -161,18 +160,16 @@ impl Github {
         };
 
         match self
-            .make_generic_put_request(&request.client_id, address, Some(&body), module)
+            .make_generic_put_request(&request.client_id, address.clone(), Some(&body), module)
             .await
         {
-            Ok((status, _)) => {
+            Ok((status, body)) => {
                 // we are OK with creating or updating
                 if status == 201 || status == 204 {
                     info!("Secret successfully uploaded");
                     Ok(0)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status_from_result(status, &address, &body))
                 }
             }
             Err(e) => Err(e),
@@ -207,13 +204,15 @@ impl Github {
         // So we use a macro to avoid duplicating code and to keep the match DRY.
         macro_rules! org_secret_action {
             ($method:ident, $action:expr) => {
-                match self.$method(client_id, address, None::<&String>, module.clone()).await {
+                match self.$method(client_id, address.clone(), None::<&String>, module.clone()).await {
                     Ok((status, _)) if status == 204 => {
                         info!("[{module}] {action} organization secret [{secret_name}] on [{repository}]");
                         Ok(0)
                     }
-                    Ok((status, _)) => Err(ApiError::GitHubError(
-                        GitHubError::UnexpectedStatusCode(status),
+                    Ok((status, body)) => Err(Self::unexpected_status_from_result(
+                        status,
+                        &address,
+                        &body,
                     )),
                     Err(e) => Err(e),
                 }
@@ -289,16 +288,14 @@ impl Github {
         let url = format!("/repos/{org}/{repository}/actions/organization-secrets?per_page={per_page}&page={page}");
 
         match self
-            .make_generic_get_request(request.client_id, url, module)
+            .make_generic_get_request(request.client_id, url.clone(), module)
             .await
         {
             Ok((status, Ok(body))) => {
                 if status == 200 {
                     Ok(body)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status(status, &url, &body))
                 }
             }
             Ok((_, Err(e))) => Err(e),

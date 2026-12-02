@@ -5,10 +5,7 @@ use plaid_stl::github::{
 };
 use serde::Serialize;
 
-use crate::{
-    apis::{github::GitHubError, ApiError},
-    loader::PlaidModule,
-};
+use crate::{apis::ApiError, loader::PlaidModule};
 
 use super::Github;
 
@@ -88,16 +85,14 @@ impl Github {
         };
 
         match self
-            .make_generic_put_request(&request.client_id, address, Some(&body), module)
+            .make_generic_put_request(&request.client_id, address.clone(), Some(&body), module)
             .await
         {
-            Ok((status, _)) => {
+            Ok((status, body)) => {
                 if status == 200 {
                     Ok(0)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status_from_result(status, &address, &body))
                 }
             }
             Err(e) => Err(e),
@@ -132,16 +127,14 @@ impl Github {
         };
 
         match self
-            .make_generic_post_request(request.client_id, address, Some(&body), module)
+            .make_generic_post_request(request.client_id, address.clone(), Some(&body), module)
             .await
         {
-            Ok((status, _)) => {
+            Ok((status, body)) => {
                 if status == 200 {
                     Ok(0)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status_from_result(status, &address, &body))
                 }
             }
             Err(e) => Err(e),

@@ -45,16 +45,14 @@ impl Github {
         });
 
         match self
-            .make_generic_patch_request(&request.client_id, address, Some(&body), module)
+            .make_generic_patch_request(&request.client_id, address.clone(), Some(&body), module)
             .await
         {
-            Ok((status, _)) => {
+            Ok((status, body)) => {
                 if status == 200 {
                     Ok(0)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status_from_result(status, &address, &body))
                 }
             }
             Err(e) => Err(e),
@@ -92,16 +90,14 @@ impl Github {
         });
 
         match self
-            .make_generic_patch_request(&request.client_id, address, Some(&body), module)
+            .make_generic_patch_request(&request.client_id, address.clone(), Some(&body), module)
             .await
         {
-            Ok((status, _)) => {
+            Ok((status, body)) => {
                 if status == 200 {
                     Ok(0)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status_from_result(status, &address, &body))
                 }
             }
             Err(e) => Err(e),
@@ -132,16 +128,14 @@ impl Github {
         // This is a bit awkward in the sense that we are deserializing and then reserializing, but it allows us to
         // avoid returning a lot of information that the rule doesn't need.
         let body = match self
-            .make_generic_get_request(&request.client_id, address, module)
+            .make_generic_get_request(&request.client_id, address.clone(), module)
             .await
         {
             Ok((status, Ok(body))) => {
                 if status == 200 {
                     body
                 } else {
-                    return Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )));
+                    return Err(Self::unexpected_status(status, &address, &body));
                 }
             }
             Ok((_, Err(e))) => return Err(e),

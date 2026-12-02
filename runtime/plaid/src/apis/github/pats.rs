@@ -6,10 +6,7 @@ use plaid_stl::github::{
 };
 use serde::Serialize;
 
-use crate::{
-    apis::{github::GitHubError, ApiError},
-    loader::PlaidModule,
-};
+use crate::{apis::ApiError, loader::PlaidModule};
 
 use super::Github;
 
@@ -29,16 +26,14 @@ impl Github {
         let address = format!("/orgs/{org}/personal-access-token-requests");
 
         match self
-            .make_generic_get_request(&request.client_id, address, module)
+            .make_generic_get_request(&request.client_id, address.clone(), module)
             .await
         {
             Ok((status, Ok(body))) => {
                 if status == 200 {
                     Ok(body)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status(status, &address, &body))
                 }
             }
             Ok((_, Err(e))) => Err(e),
@@ -65,16 +60,14 @@ impl Github {
             format!("/orgs/{org}/personal-access-token-requests/{request_id}/repositories?per_page={per_page}&page={page}");
 
         match self
-            .make_generic_get_request(&request.client_id, address, module)
+            .make_generic_get_request(&request.client_id, address.clone(), module)
             .await
         {
             Ok((status, Ok(body))) => {
                 if status == 200 {
                     Ok(body)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status(status, &address, &body))
                 }
             }
             Ok((_, Err(e))) => Err(e),
@@ -129,17 +122,14 @@ impl Github {
         };
 
         match self
-            .make_generic_post_request(&request.client_id, address, &body, module.clone())
+            .make_generic_post_request(&request.client_id, address.clone(), &body, module)
             .await
         {
             Ok((status, Ok(body))) => {
                 if status == 202 {
                     Ok(0)
                 } else {
-                    warn!("{module} failed to review FPAT requests for {org}. Status Code: {status} Return was: {body}");
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status(status, &address, &body))
                 }
             }
             Ok((_, Err(e))) => Err(e),
