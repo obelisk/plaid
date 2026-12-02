@@ -418,6 +418,47 @@ pub struct RepositoryCollaborator {
     pub permissions: Permission,
 }
 
+/// A user's calculated permission and role on a repository.
+/// Note - We only deserialize the fields we care about.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RepositoryCollaboratorPermission {
+    /// The legacy base permission, e.g. "admin" or "read".
+    pub permission: String,
+    /// The assigned role name, including custom organization roles.
+    pub role_name: String,
+    /// The collaborator whose permission was requested, if GitHub returns one.
+    pub user: Option<GitHubUser>,
+}
+
+/// The permissions that can be granted through a repository invitation.
+/// See https://docs.github.com/en/rest/collaborators/invitations?apiVersion=2026-03-10#update-a-repository-invitation
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RepositoryInvitationPermission {
+    Read,
+    Write,
+    Maintain,
+    Triage,
+    Moderate,
+    Admin,
+}
+
+/// A pending invitation to collaborate on a GitHub repository.
+/// Note - We only deserialize the fields we care about.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RepositoryInvitation {
+    /// The unique identifier of the invitation.
+    pub id: u64,
+    /// The user being invited, if the invitation was sent to a GitHub account.
+    pub invitee: Option<GitHubUser>,
+    /// The permission associated with the invitation, e.g. "read" or "write".
+    pub permissions: String,
+    /// Whether the invitation has expired, if GitHub reports it.
+    pub expired: Option<bool>,
+    /// When the invitation was created, as an ISO 8601 timestamp.
+    pub created_at: String,
+}
+
 /// Parameters sent to the runtime when triggering a GHA via repository_dispatch.
 /// See https://docs.github.com/en/rest/repos/repos?apiVersion=2022-11-28#create-a-repository-dispatch-event for more details
 #[derive(Serialize, Deserialize)]
