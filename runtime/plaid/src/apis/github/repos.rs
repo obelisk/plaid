@@ -2,16 +2,14 @@ use std::sync::Arc;
 
 use http::{HeaderMap, HeaderValue};
 use plaid_stl::github::{
-    AddUserToRepoParams, CheckCodeownersParams, CheckRepoCollaboratorParams,
-    CodeownersErrorsResponse, CodeownersStatus, CommentOnPullRequestRequest,
-    CreateOrUpdateFileRequest, DeleteRepoInvitationParams, FetchCommitParams,
-    FetchFileCustomMediaType, FetchFileRequest, GetBranchProtectionRulesParams,
-    GetBranchProtectionRulesetParams, GetCustomPropertiesValuesParams,
-    GetRepoCollaboratorPermissionParams, GetRepoCollaboratorsParams, GetRepoIdFromRepoNameParams,
-    GetRepoInvitationsParams, GetRepoNameFromRepoIdParams, GetRepoSbomParams,
-    GetWeeklyCommitCountParams, GithubApiWrapper, GithubRepository, ListFilesParams,
-    RemoveUserFromRepoParams, RequireSignedCommitsParams, UpdateBranchProtectionRuleParams,
-    UpdateRepoInvitationParams,
+    AddUserToRepoParams, CheckCodeownersParams, CodeownersErrorsResponse, CodeownersStatus,
+    CommentOnPullRequestRequest, CreateOrUpdateFileRequest, DeleteRepoInvitationParams,
+    FetchCommitParams, FetchFileCustomMediaType, FetchFileRequest, GetBranchProtectionRulesParams,
+    GetBranchProtectionRulesetParams, GetCustomPropertiesValuesParams, GetRepoCollaboratorsParams,
+    GetRepoIdFromRepoNameParams, GetRepoInvitationsParams, GetRepoNameFromRepoIdParams,
+    GetRepoSbomParams, GetWeeklyCommitCountParams, GithubApiWrapper, GithubRepository,
+    ListFilesParams, RemoveUserFromRepoParams, RepoCollaboratorParams, RequireSignedCommitsParams,
+    UpdateBranchProtectionRuleParams, UpdateRepoInvitationParams,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -386,7 +384,7 @@ impl Github {
         params: &str,
         module: Arc<PlaidModule>,
     ) -> Result<bool, ApiError> {
-        let request: GithubApiWrapper<CheckRepoCollaboratorParams> =
+        let request: GithubApiWrapper<RepoCollaboratorParams> =
             serde_json::from_str(params).map_err(|_| ApiError::BadRequest)?;
 
         let owner = self.validate_username(&request.params.owner)?;
@@ -427,7 +425,7 @@ impl Github {
         params: &str,
         module: Arc<PlaidModule>,
     ) -> Result<String, ApiError> {
-        let request: GithubApiWrapper<GetRepoCollaboratorPermissionParams> =
+        let request: GithubApiWrapper<RepoCollaboratorParams> =
             serde_json::from_str(params).map_err(|_| ApiError::BadRequest)?;
 
         let owner = self.validate_username(&request.params.owner)?;
@@ -511,14 +509,9 @@ impl Github {
         let owner = self.validate_username(&request.params.owner)?;
         let repo = self.validate_repository_name(&request.params.repo)?;
         let invitation_id = request.params.invitation_id; // this is implicitly validated because it's a u64
-        let permissions = request.params.permissions.as_str();
-        // See https://docs.github.com/en/rest/collaborators/invitations?apiVersion=2026-03-10#update-a-repository-invitation
-        // for the permissions accepted by this endpoint.
-        if !["read", "write", "maintain", "triage", "moderate", "admin"].contains(&permissions) {
-            return Err(ApiError::BadRequest);
-        }
+        let permissions = request.params.permissions; // this is implicitly validated because it's an enum
 
-        info!("Updating invitation [{invitation_id}] for [{owner}/{repo}] with permissions [{permissions}] on behalf of {module}");
+        info!("Updating invitation [{invitation_id}] for [{owner}/{repo}] with permissions [{permissions:?}] on behalf of {module}");
         let address = format!("/repos/{owner}/{repo}/invitations/{invitation_id}");
         let body = json!({ "permissions": permissions });
 
@@ -562,7 +555,12 @@ impl Github {
             .await
         {
             Ok((status, _)) => {
+                // GitHub uses 404 both for an invitation that is already gone (e.g. accepted
+                // or declined) and for resources the token cannot see, so we report it as
+                // "not deleted" rather than as a failure.
                 if status == 204 {
+                    Ok(1)
+                } else if status == 404 {
                     Ok(0)
                 } else {
                     Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(

@@ -6,7 +6,7 @@ use crate::{
     github::{
         CreateOrUpdateFileRequest, FetchFileCustomMediaType, FetchFileRequest, GithubApiWrapper,
         RepositoryCollaborator, RepositoryCollaboratorPermission, RepositoryCustomProperty,
-        RepositoryInvitation, SbomResponse,
+        RepositoryInvitation, RepositoryInvitationPermission, SbomResponse,
     },
     PlaidFunctionError,
 };
@@ -285,14 +285,15 @@ pub fn get_all_repository_collaborators_detailed(
     Ok(collaborators)
 }
 
-/// Parameters sent to the runtime when checking a repository collaborator.
+/// Parameters sent to the runtime when checking a repository collaborator or
+/// getting their permissions.
 #[derive(Deserialize, Serialize)]
-pub struct CheckRepoCollaboratorParams {
+pub struct RepoCollaboratorParams {
     /// The account owner of the repository. The name is not case sensitive.
     pub owner: String,
     /// The name of the repository without the .git extension. The name is not case sensitive.
     pub repo: String,
-    /// The GitHub username to check.
+    /// The GitHub username of the collaborator.
     pub user: String,
 }
 
@@ -303,7 +304,10 @@ pub struct CheckRepoCollaboratorParams {
 /// memberships or default organization permissions, as well as organization owners.
 ///
 /// A `false` result can also mean the repository or user does not exist, or is not
-/// visible to the configured GitHub client.
+/// visible to the configured GitHub client. Use `get_repo_collaborator_permission` when
+/// that distinction matters, as it returns an error in those cases.
+///
+/// Bot logins such as `dependabot[bot]` are not valid usernames here and return an error.
 ///
 /// See https://docs.github.com/en/rest/collaborators/collaborators?apiVersion=2026-03-10#check-if-a-user-is-a-repository-collaborator
 ///
@@ -326,7 +330,7 @@ pub fn check_repo_collaborator(
         new_host_function!(github, check_repo_collaborator);
     }
 
-    let params = CheckRepoCollaboratorParams {
+    let params = RepoCollaboratorParams {
         owner: owner.to_string(),
         repo: repo.to_string(),
         user: user.to_string(),
@@ -349,18 +353,9 @@ pub fn check_repo_collaborator(
     Ok(res != 0)
 }
 
-/// Parameters sent to the runtime when getting a repository collaborator's permissions.
-#[derive(Deserialize, Serialize)]
-pub struct GetRepoCollaboratorPermissionParams {
-    /// The account owner of the repository. The name is not case sensitive.
-    pub owner: String,
-    /// The name of the repository without the .git extension. The name is not case sensitive.
-    pub repo: String,
-    /// The GitHub username whose permissions should be retrieved.
-    pub user: String,
-}
-
 /// Get a user's calculated permission and role on a repository.
+///
+/// Bot logins such as `dependabot[bot]` are not valid usernames here and return an error.
 ///
 /// See https://docs.github.com/en/rest/collaborators/collaborators?apiVersion=2026-03-10#get-repository-permissions-for-a-user
 ///
@@ -383,7 +378,7 @@ pub fn get_repo_collaborator_permission(
         new_host_function_with_error_buffer!(github, get_repo_collaborator_permission);
     }
 
-    let params = GetRepoCollaboratorPermissionParams {
+    let params = RepoCollaboratorParams {
         owner: owner.to_string(),
         repo: repo.to_string(),
         user: user.to_string(),
@@ -516,8 +511,8 @@ pub struct UpdateRepoInvitationParams {
     pub repo: String,
     /// The unique identifier of the invitation to update.
     pub invitation_id: u64,
-    /// The permissions to grant to the invitee. Can be one of `read`, `write`, `maintain`, `triage`, `moderate`, or `admin`.
-    pub permissions: String,
+    /// The permissions to grant to the invitee.
+    pub permissions: RepositoryInvitationPermission,
 }
 
 /// Update the permissions of a pending repository invitation.
@@ -529,7 +524,7 @@ pub struct UpdateRepoInvitationParams {
 /// * `owner` - The account owner of the repository. The name is not case sensitive.
 /// * `repo` - The name of the repository without the .git extension. The name is not case sensitive.
 /// * `invitation_id` - The unique identifier of the invitation to update.
-/// * `permissions` - The permissions to grant, such as "read", "write", "triage", "maintain", "moderate", or "admin".
+/// * `permissions` - The permissions to grant to the invitee.
 ///
 /// ## Returns
 /// * `Ok(RepositoryInvitation)` with the updated invitation, or
@@ -539,7 +534,7 @@ pub fn update_repo_invitation(
     owner: impl Display,
     repo: impl Display,
     invitation_id: u64,
-    permissions: impl Display,
+    permissions: RepositoryInvitationPermission,
 ) -> Result<RepositoryInvitation, PlaidFunctionError> {
     extern "C" {
         new_host_function_with_error_buffer!(github, update_repo_invitation);
@@ -549,7 +544,7 @@ pub fn update_repo_invitation(
         owner: owner.to_string(),
         repo: repo.to_string(),
         invitation_id,
-        permissions: permissions.to_string(),
+        permissions,
     };
 
     let wrapper = GithubApiWrapper {
@@ -597,6 +592,10 @@ pub struct DeleteRepoInvitationParams {
 
 /// Delete a pending repository invitation.
 ///
+/// A `false` result means GitHub did not find the invitation: it may already have been
+/// accepted, declined or deleted, or the repository may not be visible to the configured
+/// GitHub client. In the latter case the invitation can still be pending.
+///
 /// See https://docs.github.com/en/rest/collaborators/invitations?apiVersion=2026-03-10#delete-a-repository-invitation
 ///
 /// ## Arguments
@@ -606,14 +605,14 @@ pub struct DeleteRepoInvitationParams {
 /// * `invitation_id` - The unique identifier of the invitation to delete.
 ///
 /// ## Returns
-/// * `Ok(())` if the invitation was deleted, or
+/// * `Ok(true)` if the invitation was deleted, `Ok(false)` if it was not found, or
 /// * `Err(PlaidFunctionError)` if the request fails.
 pub fn delete_repo_invitation(
     client_id: impl Display,
     owner: impl Display,
     repo: impl Display,
     invitation_id: u64,
-) -> Result<(), PlaidFunctionError> {
+) -> Result<bool, PlaidFunctionError> {
     extern "C" {
         new_host_function!(github, delete_repo_invitation);
     }
@@ -638,7 +637,7 @@ pub fn delete_repo_invitation(
         return Err(res.into());
     }
 
-    Ok(())
+    Ok(res != 0)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1244,6 +1243,22 @@ mod tests {
         let invitations: Vec<RepositoryInvitation> = serde_json::from_str(&json).unwrap();
         assert_eq!(invitations.len(), 1);
         assert_eq!(invitations[0].id, 1);
+    }
+
+    #[test]
+    fn invitation_permission_uses_github_wire_values() {
+        let params = UpdateRepoInvitationParams {
+            owner: "octocat".to_string(),
+            repo: "Hello-World".to_string(),
+            invitation_id: 1,
+            permissions: RepositoryInvitationPermission::Maintain,
+        };
+        let json = serde_json::to_string(&params).unwrap();
+        assert!(json.contains(r#""permissions":"maintain""#));
+
+        // Anything GitHub does not accept is rejected when the runtime parses the params.
+        let invalid = json.replace("maintain", "owner");
+        assert!(serde_json::from_str::<UpdateRepoInvitationParams>(&invalid).is_err());
     }
 
     #[test]

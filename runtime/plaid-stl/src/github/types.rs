@@ -430,6 +430,19 @@ pub struct RepositoryCollaboratorPermission {
     pub user: Option<GitHubUser>,
 }
 
+/// The permissions that can be granted through a repository invitation.
+/// See https://docs.github.com/en/rest/collaborators/invitations?apiVersion=2026-03-10#update-a-repository-invitation
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RepositoryInvitationPermission {
+    Read,
+    Write,
+    Maintain,
+    Triage,
+    Moderate,
+    Admin,
+}
+
 /// A pending invitation to collaborate on a GitHub repository.
 /// Note - We only deserialize the fields we care about.
 #[derive(Debug, Serialize, Deserialize)]
