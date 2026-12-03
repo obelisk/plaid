@@ -1,22 +1,28 @@
 mod utils;
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc, time::Duration};
 
 use plaid_stl::blockchain::solana::types::{
-    Cluster, ClusterRequest, GetBlockRequest, GetFeeForMessageRequest,
-    GetMinimumBalanceForRentExemptionRequest, GetMultipleAccountsRequest,
+    Cluster, ClusterRequest, Commitment, ConfirmTransactionRequest, GetBlockRequest,
+    GetFeeForMessageRequest, GetMinimumBalanceForRentExemptionRequest, GetMultipleAccountsRequest,
     GetProgramAccountsRequest, GetRecentPrioritizationFeesRequest, GetSignatureStatusesRequest,
     GetSignaturesForAddressRequest, GetTokenAccountsByOwnerRequest, GetTransactionRequest,
-    PubkeyRequest, SendTransactionRequest,
+    JsonRpcError, PubkeyRequest, SendTransactionRequest, SignatureStatus, SolanaRpcResponse,
+    TransactionConfirmation, UnvalidatedSignature,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{
     apis::{
         blockchain::{
-            common::{rpc::JsonRpcRequest, BlockchainClient, BlockchainError, ChainFamily},
-            solana::utils::RpcMethods,
+            common::{
+                rpc::JsonRpcRequest, validate_poll_options, BlockchainClient, BlockchainError,
+                ChainFamily,
+            },
+            solana::utils::{
+                build_get_signature_status_request, build_send_transaction_request, RpcMethods,
+            },
         },
         ApiError,
     },
@@ -25,30 +31,6 @@ use crate::{
 
 /// SPL Token program id — the default filter for token-account queries.
 const SPL_TOKEN_PROGRAM_ID: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
-
-/// The commitment (consistency) level applied to every Solana RPC call that accepts one.
-///
-/// Set once per Solana API in config.
-#[derive(Copy, Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Commitment {
-    Processed,
-    #[default]
-    Confirmed,
-    Finalized,
-}
-
-impl Commitment {
-    /// `getBlock` and `getSignaturesForAddress` reject `processed` (a Solana RPC
-    /// constraint), so floor `processed` to `confirmed` for those calls. `confirmed`
-    /// and `finalized` pass through unchanged.
-    fn block_safe(self) -> Self {
-        match self {
-            Self::Processed => Self::Confirmed,
-            other => other,
-        }
-    }
-}
 
 /// Solana-specific configuration ([`ChainFamily::Options`]), read from the
 /// `[apis."blockchain"."solana"]` table alongside the nodes/timeout/retries.
@@ -67,11 +49,24 @@ impl ChainFamily for Solana {
 }
 
 /// Solana-specific error conditions, carried by [`BlockchainError::Solana`].
-///
-/// Currently a placeholder: shared failure modes live on `BlockchainError` directly.
-/// Add variants here if Solana-specific errors emerge.
 #[derive(Debug)]
-pub enum SolanaError {}
+pub enum SolanaError {
+    /// The node rejected the broadcast transaction with an RPC-level error.
+    BroadcastRejected(JsonRpcError),
+    /// The transaction was broadcast, but did not reach the configured
+    /// commitment level within the poll window.
+    ConfirmationTimeout {
+        signature: String,
+        poll_attempts: u8,
+    },
+    /// The node returned an RPC-level error while polling for the signature status.
+    StatusQueryFailed(JsonRpcError),
+    /// The transaction was confirmed but failed on-chain.
+    TransactionFailed {
+        signature: String,
+        err: serde_json::Value,
+    },
+}
 
 impl BlockchainClient<Solana> {
     /// Submits a fully-signed, b64 encoded transaction to the cluster's `sendTransaction` RPC.
@@ -84,12 +79,7 @@ impl BlockchainClient<Solana> {
             .map_err(BlockchainError::SerdeError)?;
         let cluster = request.cluster;
 
-        // [base64Tx, { "encoding": "base64", "preflightCommitment": <configured> }]
-        let params = (
-            request.transaction,
-            json!({ "encoding": "base64", "preflightCommitment": self.options.commitment }),
-        );
-        let request = JsonRpcRequest::new(RpcMethods::SendTransaction, Some(params));
+        let request = build_send_transaction_request(request.transaction, self.options.commitment);
 
         self.execute_rpc_call(cluster, request, module).await
     }
@@ -223,11 +213,10 @@ impl BlockchainClient<Solana> {
             .map_err(BlockchainError::SerdeError)?;
         let cluster = request.cluster;
 
-        let params = (
+        let request = build_get_signature_status_request(
             request.signatures,
-            json!({ "searchTransactionHistory": request.search_transaction_history }),
+            request.search_transaction_history,
         );
-        let request = JsonRpcRequest::new(RpcMethods::GetSignatureStatuses, Some(params));
 
         self.execute_rpc_call(cluster, request, module).await
     }
@@ -506,6 +495,141 @@ impl BlockchainClient<Solana> {
         let request = JsonRpcRequest::new(RpcMethods::GetSignaturesForAddress, Some(params));
 
         self.execute_rpc_call(cluster, request, module).await
+    }
+
+    /// Broadcasts a fully-signed transaction and polls for its confirmation
+    /// until it reaches the configured commitment level or the poll budget is
+    /// exhausted.
+    pub async fn confirm_transaction(
+        &self,
+        params: &str,
+        module: Arc<PlaidModule>,
+    ) -> Result<String, ApiError> {
+        let ConfirmTransactionRequest {
+            cluster,
+            transaction,
+            signature,
+            options,
+        } = serde_json::from_str::<ConfirmTransactionRequest>(params)
+            .map_err(BlockchainError::SerdeError)?;
+
+        validate_poll_options(&module, &options)?;
+
+        // Broadcast transaction. An RPC-level error from the node is a
+        // definitive rejection; transport-level failures are ambiguous (the node
+        // may have received and gossiped the transaction before the response was
+        // lost) and fall through to polling.
+        let broadcast_request =
+            build_send_transaction_request(transaction, self.options.commitment);
+        let mut signature = signature;
+        match self
+            .execute_rpc_call(cluster, broadcast_request, module.clone())
+            .await
+        {
+            Ok(response) => {
+                let response = serde_json::from_str::<SolanaRpcResponse>(&response)
+                    .map_err(BlockchainError::SerdeError)?;
+
+                if let Some(error) = response.error {
+                    return Err(
+                        BlockchainError::Solana(SolanaError::BroadcastRejected(error)).into(),
+                    );
+                }
+
+                // `sendTransaction` returns the single signature of the
+                // submitted transaction; prefer it over the caller-supplied one.
+                if let Some(result) = response.result {
+                    signature =
+                        serde_json::from_value(result).map_err(BlockchainError::SerdeError)?;
+                }
+            }
+            // Transport-level failures are ambiguous
+            Err(ApiError::BlockchainError(
+                e @ (BlockchainError::NetworkError(_) | BlockchainError::AllNodesFailed),
+            )) => {
+                warn!(
+                    "Module [{module}] broadcast transaction [{signature}] on [{cluster}] but the response was lost ({e:?}); polling for its confirmation anyway"
+                );
+            }
+            Err(e) => return Err(e),
+        }
+
+        // Poll for confirmation. A missing status means the cluster has not seen
+        // the signature yet, so keep polling until the budget is exhausted.
+        let signatures: Cow<'_, [UnvalidatedSignature]> =
+            Cow::Borrowed(std::slice::from_ref(&signature));
+        let get_sig_status_request = build_get_signature_status_request(signatures, false);
+
+        let sleep_duration = Duration::from_millis(u64::from(options.poll_interval_ms));
+        for attempt in 1..=options.max_poll_attempts {
+            tokio::time::sleep(sleep_duration).await;
+
+            match self
+                .execute_rpc_call(cluster, get_sig_status_request.clone(), module.clone())
+                .await
+            {
+                Ok(response) => {
+                    let response = serde_json::from_str::<SolanaRpcResponse>(&response)
+                        .map_err(BlockchainError::SerdeError)?;
+
+                    if let Some(error) = response.error {
+                        return Err(
+                            BlockchainError::Solana(SolanaError::StatusQueryFailed(error)).into(),
+                        );
+                    }
+
+                    // `getSignatureStatuses` returns one entry per requested
+                    // signature, `null` while the cluster has not seen it.
+                    let statuses = response
+                        .result
+                        .map(|result| {
+                            serde_json::from_value::<Vec<Option<SignatureStatus>>>(result)
+                        })
+                        .transpose()
+                        .map_err(BlockchainError::SerdeError)?
+                        .unwrap_or_default();
+
+                    match statuses.into_iter().next().flatten() {
+                        Some(mut status) if self.options.commitment.is_reached_by(&status) => {
+                            if let Some(err) = status.err.take() {
+                                return Err(BlockchainError::Solana(
+                                    SolanaError::TransactionFailed {
+                                        signature: signature.to_string(),
+                                        err,
+                                    },
+                                )
+                                .into());
+                            }
+
+                            return serde_json::to_string(&TransactionConfirmation {
+                                signature,
+                                status,
+                            })
+                            .map_err(BlockchainError::SerdeError)
+                            .map_err(ApiError::from);
+                        }
+                        Some(_) => debug!(
+                            "Transaction [{signature}] on [{cluster}] not yet at the configured commitment (poll attempt {attempt}/{})",
+                            options.max_poll_attempts
+                        ),
+                        None => debug!(
+                            "Transaction [{signature}] on [{cluster}] not yet seen by the cluster (poll attempt {attempt}/{})",
+                            options.max_poll_attempts
+                        ),
+                    }
+                }
+                // Transient failure (network error, 5xx, 429): the transaction
+                // may still be mined, so keep polling.
+                Err(ApiError::BlockchainError(e)) if e.is_retryable() => continue,
+                Err(e) => return Err(e),
+            }
+        }
+
+        Err(BlockchainError::Solana(SolanaError::ConfirmationTimeout {
+            signature: signature.to_string(),
+            poll_attempts: options.max_poll_attempts,
+        })
+        .into())
     }
 }
 
