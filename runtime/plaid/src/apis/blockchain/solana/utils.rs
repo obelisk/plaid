@@ -1,11 +1,18 @@
-use std::fmt::Display;
+use std::{borrow::Cow, fmt::Display};
 
+use plaid_stl::blockchain::solana::types::UnvalidatedSignature;
 use serde::Serialize;
+use serde_json::json;
+
+use plaid_stl::blockchain::solana::types::Commitment;
+
+use crate::apis::blockchain::common::rpc::JsonRpcRequest;
 
 /// JSON-RPC methods we can call on Solana nodes.
 ///
 /// Mirrors `evm::utils::RpcMethods`. The generic `execute_rpc_call` requires the
 /// method type to be `Serialize` (wire format) + `Display` (logging).
+#[derive(Clone)]
 pub enum RpcMethods {
     SendTransaction,
     GetBalance,
@@ -64,4 +71,27 @@ impl Serialize for RpcMethods {
     {
         serializer.serialize_str(&self.to_string())
     }
+}
+
+pub fn build_send_transaction_request(
+    transaction: Cow<'_, str>,
+    commitment: Commitment,
+) -> JsonRpcRequest<'_, RpcMethods, (Cow<'_, str>, serde_json::Value)> {
+    // [base64Tx, { "encoding": "base64", "preflightCommitment": <configured> }]
+    let params = (
+        transaction,
+        json!({ "encoding": "base64", "preflightCommitment": commitment }),
+    );
+    JsonRpcRequest::new(RpcMethods::SendTransaction, Some(params))
+}
+
+pub fn build_get_signature_status_request(
+    signatures: Cow<'_, [UnvalidatedSignature]>,
+    search_tx_history: bool,
+) -> JsonRpcRequest<'_, RpcMethods, (Cow<'_, [UnvalidatedSignature]>, serde_json::Value)> {
+    let params = (
+        signatures,
+        json!({ "searchTransactionHistory": search_tx_history }),
+    );
+    JsonRpcRequest::new(RpcMethods::GetSignatureStatuses, Some(params))
 }
