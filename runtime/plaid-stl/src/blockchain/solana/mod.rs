@@ -6,13 +6,14 @@ use std::borrow::Cow;
 pub use utils::{parse_rpc_response, SolanaError};
 
 use crate::blockchain::solana::types::{
-    Cluster, ClusterRequest, GetBlockRequest, GetFeeForMessageRequest,
+    Cluster, ClusterRequest, ConfirmTransactionRequest, GetBlockRequest, GetFeeForMessageRequest,
     GetMinimumBalanceForRentExemptionRequest, GetMultipleAccountsRequest,
     GetProgramAccountsRequest, GetRecentPrioritizationFeesRequest, GetSignatureStatusesRequest,
     GetSignaturesForAddressRequest, GetTokenAccountsByOwnerRequest, GetTransactionRequest,
     ProgramAccountsFilters, PubkeyRequest, SendTransactionRequest, SolanaRpcResponse,
-    UnvalidatedPubkey, UnvalidatedSignature,
+    TransactionConfirmation, UnvalidatedPubkey, UnvalidatedSignature,
 };
+use crate::blockchain::ConfirmTransactionOptions;
 use crate::PlaidFunctionError;
 use serde::Serialize;
 
@@ -478,6 +479,48 @@ pub fn get_signatures_for_address(
         )
     };
     finish(res, buffer)
+}
+
+/// Broadcasts a fully-signed transaction and polls until it reaches the
+/// configured commitment level.
+///
+/// Returns the [`TransactionConfirmation`] describing the confirmed
+/// transaction. If the transaction is not confirmed within
+/// `options.max_poll_attempts` polls (spaced `options.poll_interval_ms` apart),
+/// an error is returned — the transaction may still be confirmed later, so
+/// callers should not blindly re-broadcast.
+pub fn confirm_transaction(
+    transaction: impl AsRef<str>,
+    signature: UnvalidatedSignature,
+    cluster: Cluster,
+    options: ConfirmTransactionOptions,
+) -> Result<TransactionConfirmation, PlaidFunctionError> {
+    extern "C" {
+        new_host_function_with_error_buffer!(blockchain_solana, confirm_transaction);
+    }
+    let request = serialize_request(&ConfirmTransactionRequest {
+        cluster,
+        transaction: Cow::Borrowed(transaction.as_ref()),
+        signature,
+        options,
+    })?;
+    let mut buffer = vec![0; RETURN_BUFFER_SIZE];
+    let res = unsafe {
+        blockchain_solana_confirm_transaction(
+            request.as_ptr(),
+            request.len(),
+            buffer.as_mut_ptr(),
+            RETURN_BUFFER_SIZE,
+        )
+    };
+    if res < 0 {
+        return Err(res.into());
+    }
+    buffer.truncate(res as usize);
+    match std::str::from_utf8(&buffer) {
+        Ok(x) => serde_json::from_str(x).map_err(|_| PlaidFunctionError::InternalApiError),
+        Err(_) => Err(PlaidFunctionError::InternalApiError),
+    }
 }
 
 /// Serialize a request type to the JSON the host expects.
