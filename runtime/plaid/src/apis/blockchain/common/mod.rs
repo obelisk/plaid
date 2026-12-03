@@ -19,12 +19,22 @@ use crate::{
     parse_duration,
 };
 use http::{header::CONTENT_TYPE, HeaderMap, HeaderValue, StatusCode};
+use plaid_stl::blockchain::ConfirmTransactionOptions;
 use reqwest::Client;
 use serde::{de, Deserialize, Serialize};
 use std::{
     collections::HashMap, fmt::Display, hash::Hash, str::FromStr, sync::Arc, time::Duration,
 };
 use url::Url;
+
+/// Minimum interval between receipt polls, so a misconfigured module cannot
+/// hammer the node pool in a tight loop.
+const MIN_POLL_INTERVAL_MS: u16 = 100;
+
+/// Upper bound on the total time a `confirm_transaction` call may spend sleeping
+/// (`max_poll_attempts * poll_interval_ms`). This host call blocks a runtime
+/// thread while the module waits, so the window must stay bounded.
+const MAX_CONFIRMATION_WINDOW_MS: u64 = 60_000;
 
 /// Identifies a chain family which can be interacted with through Json-RPC 2.0. This trait is
 /// mainly used as a type parameter to BlockchainClient.
@@ -392,4 +402,37 @@ impl<C: ChainFamily> BlockchainClient<C> {
 
         Err(last_error.into())
     }
+}
+
+/// Validates the polling options for [`BlockchainClient::confirm_transaction`].
+///
+/// Returns an error if the options would either hammer the node pool or block a runtime thread
+/// for an unbounded amount of time.
+pub fn validate_poll_options(
+    module: &PlaidModule,
+    options: &ConfirmTransactionOptions,
+) -> Result<(), ApiError> {
+    if options.max_poll_attempts == 0 {
+        warn!("Module [{module}] requested confirm_transaction with max_poll_attempts = 0");
+        return Err(ApiError::BadRequest);
+    }
+
+    if options.poll_interval_ms < MIN_POLL_INTERVAL_MS {
+        warn!(
+            "Module [{module}] requested confirm_transaction with poll_interval_ms = {} (minimum {MIN_POLL_INTERVAL_MS})",
+            options.poll_interval_ms
+        );
+        return Err(ApiError::BadRequest);
+    }
+
+    let confirmation_window_ms =
+        u64::from(options.max_poll_attempts) * u64::from(options.poll_interval_ms);
+    if confirmation_window_ms > MAX_CONFIRMATION_WINDOW_MS {
+        warn!(
+            "Module [{module}] requested confirm_transaction window of {confirmation_window_ms}ms (maximum {MAX_CONFIRMATION_WINDOW_MS}ms)"
+        );
+        return Err(ApiError::BadRequest);
+    }
+
+    Ok(())
 }

@@ -8,7 +8,7 @@ use crate::apis::blockchain::common::BlockchainError;
 /// Both EVM and Solana speak JSON-RPC 2.0 over HTTP; only the set of method
 /// names differs. Each chain family supplies its own `method` enum (which must
 /// be `Serialize` for the wire format and `Display` for logging).
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 pub struct JsonRpcRequest<'a, M: Serialize, P: Serialize> {
     pub jsonrpc: &'a str,
     pub method: M,

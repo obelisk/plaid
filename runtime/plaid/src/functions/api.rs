@@ -827,6 +827,12 @@ impl_new_sub_module_function_with_error_buffer!(
     get_signatures_for_address,
     ALLOW_IN_TEST_MODE
 );
+impl_new_sub_module_function_with_error_buffer!(
+    blockchain,
+    solana,
+    confirm_transaction,
+    DISALLOW_IN_TEST_MODE
+);
 
 // Bloom filter functions
 impl_new_function_with_error_buffer!(bloom_filter, build_with_items, ALLOW_IN_TEST_MODE);
@@ -1107,6 +1113,7 @@ define_api_functions! {
         "blockchain_solana_get_recent_prioritization_fees" => blockchain_solana_get_recent_prioritization_fees,
         "blockchain_solana_simulate_transaction"           => blockchain_solana_simulate_transaction,
         "blockchain_solana_get_signatures_for_address"     => blockchain_solana_get_signatures_for_address,
+        "blockchain_solana_confirm_transaction"            => blockchain_solana_confirm_transaction,
 
         // Bloomfilter calls
         "bloom_filter_build_with_items" => bloom_filter_build_with_items,
