@@ -4,7 +4,8 @@ use crate::{
     apis::{
         blockchain::{
             common::{
-                rpc::JsonRpcRequest, BlockchainClient, BlockchainError, ChainFamily, NoOptions,
+                rpc::JsonRpcRequest, validate_poll_options, BlockchainClient, BlockchainError,
+                ChainFamily, NoOptions,
             },
             evm::utils::{compute_transaction_hash, RpcMethods},
         },
@@ -14,10 +15,10 @@ use crate::{
 };
 use log::{debug, warn};
 use plaid_stl::blockchain::evm::types::{
-    BasicRpcResponse, ChainId, ConfirmTransactionOptions, ConfirmTransactionRequest,
-    DetailedRpcResponse, EstimateGasRequest, EthCallRequest, GetAddressMetadataRequest,
-    GetBlockRequest, GetFeeHistoryRequest, GetGasPriceRequest, GetLogsRequest,
-    GetTransactionRequest, JsonRpcError, SendRawTransactionRequest, TransactionReceipt,
+    BasicRpcResponse, ChainId, ConfirmTransactionRequest, DetailedRpcResponse, EstimateGasRequest,
+    EthCallRequest, GetAddressMetadataRequest, GetBlockRequest, GetFeeHistoryRequest,
+    GetGasPriceRequest, GetLogsRequest, GetTransactionRequest, JsonRpcError,
+    SendRawTransactionRequest, TransactionReceipt,
 };
 use serde_json::{json, Number, Value};
 use std::sync::Arc;
@@ -29,15 +30,6 @@ impl ChainFamily for Evm {
     type Identifier = ChainId;
     type Options = NoOptions;
 }
-
-/// Minimum interval between receipt polls, so a misconfigured module cannot
-/// hammer the node pool in a tight loop.
-const MIN_POLL_INTERVAL_MS: u16 = 100;
-
-/// Upper bound on the total time a `confirm_transaction` call may spend sleeping
-/// (`max_poll_attempts * poll_interval_ms`). This host call blocks a runtime
-/// thread while the module waits, so the window must stay bounded.
-const MAX_CONFIRMATION_WINDOW_MS: u64 = 60_000;
 
 /// EVM-specific error conditions, carried by [`BlockchainError::Evm`].
 #[derive(Debug)]
@@ -421,37 +413,4 @@ impl BlockchainClient<Evm> {
         })
         .into())
     }
-}
-
-/// Validates the polling options for [`BlockchainClient::confirm_transaction`].
-///
-/// Returns an error if the options would either hammer the node pool or block a runtime thread
-/// for an unbounded amount of time.
-fn validate_poll_options(
-    module: &PlaidModule,
-    options: &ConfirmTransactionOptions,
-) -> Result<(), ApiError> {
-    if options.max_poll_attempts == 0 {
-        warn!("Module [{module}] requested confirm_transaction with max_poll_attempts = 0");
-        return Err(ApiError::BadRequest);
-    }
-
-    if options.poll_interval_ms < MIN_POLL_INTERVAL_MS {
-        warn!(
-            "Module [{module}] requested confirm_transaction with poll_interval_ms = {} (minimum {MIN_POLL_INTERVAL_MS})",
-            options.poll_interval_ms
-        );
-        return Err(ApiError::BadRequest);
-    }
-
-    let confirmation_window_ms =
-        u64::from(options.max_poll_attempts) * u64::from(options.poll_interval_ms);
-    if confirmation_window_ms > MAX_CONFIRMATION_WINDOW_MS {
-        warn!(
-            "Module [{module}] requested confirm_transaction window of {confirmation_window_ms}ms (maximum {MAX_CONFIRMATION_WINDOW_MS}ms)"
-        );
-        return Err(ApiError::BadRequest);
-    }
-
-    Ok(())
 }
