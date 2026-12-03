@@ -66,6 +66,9 @@ pub enum SolanaError {
         signature: String,
         err: serde_json::Value,
     },
+    /// The node returned a signature that does not match the one the caller
+    /// supplied for the transaction it broadcast.
+    SignatureMismatch { expected: String, returned: String },
 }
 
 impl BlockchainClient<Solana> {
@@ -521,7 +524,6 @@ impl BlockchainClient<Solana> {
         // lost) and fall through to polling.
         let broadcast_request =
             build_send_transaction_request(transaction, self.options.commitment);
-        let mut signature = signature;
         match self
             .execute_rpc_call(cluster, broadcast_request, module.clone())
             .await
@@ -536,11 +538,20 @@ impl BlockchainClient<Solana> {
                     );
                 }
 
-                // `sendTransaction` returns the single signature of the
-                // submitted transaction; prefer it over the caller-supplied one.
+                // `sendTransaction` returns the signature of the transaction it
+                // accepted. It must match the one the caller supplied, otherwise
+                // we would poll for a transaction we never broadcast.
                 if let Some(result) = response.result {
-                    signature =
+                    let returned: UnvalidatedSignature =
                         serde_json::from_value(result).map_err(BlockchainError::SerdeError)?;
+
+                    if returned != signature {
+                        return Err(BlockchainError::Solana(SolanaError::SignatureMismatch {
+                            expected: signature.to_string(),
+                            returned: returned.to_string(),
+                        })
+                        .into());
+                    }
                 }
             }
             // Transport-level failures are ambiguous: the node may have received
