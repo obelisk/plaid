@@ -5,7 +5,7 @@ use std::{
 
 use serde::{de, Deserialize, Serialize};
 
-use crate::blockchain::ConfirmTransactionOptions;
+pub use crate::blockchain::ConfirmTransactionOptions;
 
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct ChainId(u64);

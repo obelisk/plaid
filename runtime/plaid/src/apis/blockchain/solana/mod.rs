@@ -7,8 +7,8 @@ use plaid_stl::blockchain::solana::types::{
     GetFeeForMessageRequest, GetMinimumBalanceForRentExemptionRequest, GetMultipleAccountsRequest,
     GetProgramAccountsRequest, GetRecentPrioritizationFeesRequest, GetSignatureStatusesRequest,
     GetSignaturesForAddressRequest, GetTokenAccountsByOwnerRequest, GetTransactionRequest,
-    JsonRpcError, PubkeyRequest, SendTransactionRequest, SignatureStatus, SolanaRpcResponse,
-    TransactionConfirmation, UnvalidatedSignature,
+    JsonRpcError, PubkeyRequest, SendTransactionRequest, SignatureStatusesResult,
+    SolanaRpcResponse, TransactionConfirmation, UnvalidatedSignature,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -543,7 +543,9 @@ impl BlockchainClient<Solana> {
                         serde_json::from_value(result).map_err(BlockchainError::SerdeError)?;
                 }
             }
-            // Transport-level failures are ambiguous
+            // Transport-level failures are ambiguous: the node may have received
+            // and gossiped the transaction before the response was lost, so fall
+            // through to polling rather than failing the request.
             Err(ApiError::BlockchainError(
                 e @ (BlockchainError::NetworkError(_) | BlockchainError::AllNodesFailed),
             )) => {
@@ -578,12 +580,14 @@ impl BlockchainClient<Solana> {
                         );
                     }
 
-                    // `getSignatureStatuses` returns one entry per requested
-                    // signature, `null` while the cluster has not seen it.
+                    // `getSignatureStatuses` wraps the per-signature entries in a
+                    // `context`/`value` envelope; `value` holds one entry per
+                    // requested signature, `null` while the cluster has not seen it.
                     let statuses = response
                         .result
                         .map(|result| {
-                            serde_json::from_value::<Vec<Option<SignatureStatus>>>(result)
+                            serde_json::from_value::<SignatureStatusesResult>(result)
+                                .map(|result| result.value)
                         })
                         .transpose()
                         .map_err(BlockchainError::SerdeError)?
