@@ -379,10 +379,12 @@ impl Commitment {
 
     /// Whether a reported signature status satisfies this commitment level.
     ///
-    /// A status with no `confirmationStatus` is only treated as satisfying
-    /// `processed`, since the cluster has not yet assigned it a stronger level.
+    /// A status without an explicit `confirmationStatus` never satisfies a
+    /// commitment: the cluster has not told us what level it reached.
     pub fn is_reached_by(self, status: &SignatureStatus) -> bool {
-        status.confirmation_status.unwrap_or(Commitment::Processed) >= self
+        status
+            .confirmation_status
+            .is_some_and(|reached| reached >= self)
     }
 }
 
