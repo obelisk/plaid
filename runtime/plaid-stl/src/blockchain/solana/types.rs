@@ -414,3 +414,29 @@ pub struct TransactionConfirmation {
     /// Status reported by the cluster.
     pub status: SignatureStatus,
 }
+
+/// The `context` of a Solana JSON-RPC response.
+///
+/// Present on responses whose result depends on cluster state, so the caller
+/// can tell which slot the answer was evaluated against.
+#[derive(Clone, Debug, Deserialize)]
+pub struct RpcResponseContext {
+    /// Slot the response was evaluated at.
+    pub slot: u64,
+    /// API version of the node that served the response, if reported.
+    #[serde(rename = "apiVersion")]
+    pub api_version: Option<String>,
+}
+
+/// The `result` of a `getSignatureStatuses` call.
+///
+/// Solana wraps the status array in a `context`/`value` envelope rather than
+/// returning the array directly.
+#[derive(Clone, Debug, Deserialize)]
+pub struct SignatureStatusesResult {
+    /// Slot the statuses were evaluated at.
+    pub context: RpcResponseContext,
+    /// One entry per requested signature, `null` while the cluster has not
+    /// seen that signature.
+    pub value: Vec<Option<SignatureStatus>>,
+}
