@@ -81,11 +81,7 @@ impl Github {
                 .await?;
             let body = match body {
                 Ok(body) if status == 200 => body,
-                Ok(_) => {
-                    return Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
-                }
+                Ok(body) => return Err(Self::unexpected_status(status, &address, &body)),
                 Err(e) => return Err(e),
             };
             let page: Vec<serde_json::Value> = serde_json::from_str(&body)

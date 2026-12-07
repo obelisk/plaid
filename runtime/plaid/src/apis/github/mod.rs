@@ -36,6 +36,12 @@ use super::ApiError;
 /// configured GitHub client owns.
 const UNATTRIBUTED_CLIENT: &str = "unattributed";
 
+/// Maximum number of characters of a GitHub response body to include in an error.
+///
+/// GitHub error bodies are usually small JSON documents, but we cap them anyway so an
+/// unexpectedly large response cannot bloat the error that is logged at the API boundary.
+const MAX_ERROR_BODY_CHARS: usize = 1024;
+
 #[derive(Deserialize, Clone)]
 #[serde(untagged)]
 pub enum Authentication {
@@ -103,7 +109,14 @@ pub enum GitHubError {
     GraphQLUnserializable,
     GraphQLQueryUnknown(String),
     GraphQLInvalidCharacters(String),
-    UnexpectedStatusCode(u16),
+    UnexpectedStatusCode {
+        /// The status code returned by GitHub.
+        status: u16,
+        /// The URL of the request that failed.
+        url: String,
+        /// The response body, capped to a maximum number of characters.
+        body: String,
+    },
     GraphQLRequestError(String),
     ClientError(octocrab::Error),
     InvalidInput(String),
@@ -192,6 +205,36 @@ impl Github {
     fn record_transport_error(&self, client: &str, method: &Method) {
         if let Some(metrics) = self.metrics.as_deref() {
             metrics.record_transport_error(client, method);
+        }
+    }
+
+    /// Build an `UnexpectedStatusCode` error that carries the failed request's URL and
+    /// (at most [`MAX_ERROR_BODY_CHARS`] characters of) its response body.
+    ///
+    /// The error is logged at the API boundary, which already includes the module name and
+    /// the host function, so the URL and body make the log line self-contained.
+    fn unexpected_status(status: u16, url: &str, body: &str) -> ApiError {
+        ApiError::GitHubError(GitHubError::UnexpectedStatusCode {
+            status,
+            url: url.to_string(),
+            body: body.chars().take(MAX_ERROR_BODY_CHARS).collect(),
+        })
+    }
+
+    /// Variant of [`Self::unexpected_status`] for callers that have not unwrapped the
+    /// response body yet. If the body could not be read, that failure is recorded instead.
+    fn unexpected_status_from_result(
+        status: u16,
+        url: &str,
+        body: &Result<String, ApiError>,
+    ) -> ApiError {
+        match body {
+            Ok(body) => Self::unexpected_status(status, url, body),
+            Err(e) => Self::unexpected_status(
+                status,
+                url,
+                &format!("<could not read response body: {e:?}>"),
+            ),
         }
     }
 
@@ -648,5 +691,45 @@ mod tests {
             Github::with_metrics(test_config(), Some(&handle)),
             Err(ApiError::GitHubError(GitHubError::MetricsRegistration(_)))
         ));
+    }
+
+    /// Unwrap an `UnexpectedStatusCode` into `(status, url, body)`.
+    fn extract(error: ApiError) -> (u16, String, String) {
+        match error {
+            ApiError::GitHubError(GitHubError::UnexpectedStatusCode { status, url, body }) => {
+                (status, url, body)
+            }
+            other => panic!("expected UnexpectedStatusCode, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unexpected_status_carries_status_url_and_body() {
+        let (status, url, body) = extract(Github::unexpected_status(
+            404,
+            "/repos/o/r",
+            "{\"message\":\"Not Found\"}",
+        ));
+        assert_eq!(status, 404);
+        assert_eq!(url, "/repos/o/r");
+        assert_eq!(body, "{\"message\":\"Not Found\"}");
+    }
+
+    #[test]
+    fn unexpected_status_caps_the_body_in_characters() {
+        // Multi-byte characters ensure the cap is counted in characters, not bytes.
+        let body = "é".repeat(MAX_ERROR_BODY_CHARS + 100);
+        let (_, _, captured) = extract(Github::unexpected_status(500, "/x", &body));
+        assert_eq!(captured.chars().count(), MAX_ERROR_BODY_CHARS);
+    }
+
+    #[test]
+    fn unexpected_status_from_result_records_an_unreadable_body() {
+        let body: Result<String, ApiError> = Err(ApiError::BadRequest);
+        let (status, url, captured) =
+            extract(Github::unexpected_status_from_result(502, "/x", &body));
+        assert_eq!(status, 502);
+        assert_eq!(url, "/x");
+        assert!(captured.starts_with("<could not read response body:"));
     }
 }

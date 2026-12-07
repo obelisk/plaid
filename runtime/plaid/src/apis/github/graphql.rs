@@ -56,7 +56,7 @@ impl Github {
         &self,
         client_id: impl Display,
         query: T,
-        module: Arc<PlaidModule>,
+        _module: Arc<PlaidModule>,
     ) -> Result<String, ApiError> {
         let client_id = client_id.to_string();
         let client = self.clients.get(&client_id).ok_or_else(|| {
@@ -81,10 +81,11 @@ impl Github {
         if status == 200 {
             Ok(body)
         } else {
-            warn!("Failed GraphQL query from module: {module}. Status Code: {status} Return was: {body}");
-            Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
+            Err(Self::unexpected_status(
                 status.as_u16(),
-            )))
+                GITHUB_GQL_API,
+                &body,
+            ))
         }
     }
 
