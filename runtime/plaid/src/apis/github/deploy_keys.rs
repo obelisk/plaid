@@ -3,10 +3,7 @@ use std::sync::Arc;
 use plaid_stl::github::{CreateDeployKeyParams, DeleteDeployKeyParams, GithubApiWrapper};
 use serde::Serialize;
 
-use crate::{
-    apis::{github::GitHubError, ApiError},
-    loader::PlaidModule,
-};
+use crate::{apis::ApiError, loader::PlaidModule};
 
 use super::Github;
 
@@ -29,16 +26,19 @@ impl Github {
         let address = format!("/repos/{owner}/{repo}/keys/{key_id}");
 
         match self
-            .make_generic_delete_request(request.client_id, address, None::<&String>, module)
+            .make_generic_delete_request(
+                request.client_id,
+                address.clone(),
+                None::<&String>,
+                module,
+            )
             .await
         {
-            Ok((status, Ok(_))) => {
+            Ok((status, Ok(body))) => {
                 if status == 204 {
                     Ok(0)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status(status, &address, &body))
                 }
             }
             Ok((_, Err(e))) => Err(e),
@@ -91,7 +91,7 @@ impl Github {
         let address = format!("/repos/{owner}/{repo}/keys");
 
         match self
-            .make_generic_post_request(request.client_id, address, Some(&body), module)
+            .make_generic_post_request(request.client_id, address.clone(), Some(&body), module)
             .await
         {
             Ok((status, Ok(body))) => {
@@ -100,9 +100,7 @@ impl Github {
                         serde_json::from_str(&body).map_err(|_| ApiError::BadRequest)?;
                     Ok(response.id.to_string())
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status(status, &address, &body))
                 }
             }
             Ok((_, Err(e))) => Err(e),

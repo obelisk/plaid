@@ -54,7 +54,7 @@ impl Github {
         &self,
         client_id: impl Display,
         query: T,
-        module: Arc<PlaidModule>,
+        _module: Arc<PlaidModule>,
     ) -> Result<String, ApiError> {
         let client = self.clients.get(&client_id.to_string()).ok_or_else(|| {
             ApiError::GitHubError(GitHubError::InvalidInput(format!(
@@ -67,22 +67,19 @@ impl Github {
 
         match request {
             Ok(r) => {
-                if r.status() == 200 {
-                    let body = client.body_to_string(r).await.map_err(|e| {
-                        ApiError::GitHubError(GitHubError::GraphQLRequestError(e.to_string()))
-                    })?;
+                let status = r.status();
+                let body = client.body_to_string(r).await.map_err(|e| {
+                    ApiError::GitHubError(GitHubError::GraphQLRequestError(e.to_string()))
+                })?;
 
+                if status == 200 {
                     Ok(body)
                 } else {
-                    let status = r.status();
-                    let body = client.body_to_string(r).await.map_err(|e| {
-                        ApiError::GitHubError(GitHubError::GraphQLRequestError(e.to_string()))
-                    })?;
-
-                    warn!("Failed GraphQL query from module: {module}. Status Code: {status} Return was: {body}");
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
+                    Err(Self::unexpected_status(
                         status.as_u16(),
-                    )))
+                        GITHUB_GQL_API,
+                        &body,
+                    ))
                 }
             }
             Err(e) => Err(ApiError::GitHubError(GitHubError::ClientError(e))),

@@ -6,10 +6,7 @@ use plaid_stl::github::{
 };
 
 use super::Github;
-use crate::{
-    apis::{github::GitHubError, ApiError},
-    loader::PlaidModule,
-};
+use crate::{apis::ApiError, loader::PlaidModule};
 
 impl Github {
     /// Search for files with given name.
@@ -95,16 +92,14 @@ impl Github {
         let address = format!("/search/code?q={query}&per_page={per_page}&page={page}");
 
         match self
-            .make_generic_get_request(&request.client_id, address, module)
+            .make_generic_get_request(&request.client_id, address.clone(), module)
             .await
         {
             Ok((status, Ok(body))) => {
                 if status == 200 {
                     Ok(body)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status(status, &address, &body))
                 }
             }
             Ok((_, Err(e))) => Err(e),
@@ -134,7 +129,7 @@ impl Github {
         match self
             .make_app_authenticated_post_request(
                 &request.client_id,
-                address,
+                address.clone(),
                 &request.params.body,
                 module,
             )
@@ -146,9 +141,7 @@ impl Github {
                         serde_json::from_str(&body).map_err(|_| ApiError::BadRequest)?;
                     Ok(serde_json::to_string(&response).map_err(|_| ApiError::BadRequest)?)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status(status, &address, &body))
                 }
             }
             Ok((_, Err(e))) => Err(e),
@@ -176,16 +169,14 @@ impl Github {
         let address = "https://api.github.com/installation/token".to_string();
 
         match self
-            .make_delete_request_with_token(address, None::<&String>, token.clone(), module)
+            .make_delete_request_with_token(address.clone(), None::<&String>, token.clone(), module)
             .await
         {
-            Ok((status, Ok(_))) => {
+            Ok((status, Ok(body))) => {
                 if status == 204 {
                     Ok(0)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status(status, &address, &body))
                 }
             }
             Ok((_, Err(e))) => Err(e),

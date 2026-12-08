@@ -1,10 +1,7 @@
 use std::sync::Arc;
 
 use super::Github;
-use crate::{
-    apis::{github::GitHubError, ApiError},
-    loader::PlaidModule,
-};
+use crate::{apis::ApiError, loader::PlaidModule};
 use plaid_stl::github::{GetOrCreateBranchReferenceParams, GitRef, GithubApiWrapper};
 
 impl Github {
@@ -33,7 +30,7 @@ impl Github {
         let address = format!("/repos/{owner}/{repo}/git/ref/{}", request.params.reference);
 
         match self
-            .make_generic_get_request(&request.client_id, address, module)
+            .make_generic_get_request(&request.client_id, address.clone(), module)
             .await
         {
             Ok((status, Ok(body))) => {
@@ -42,9 +39,7 @@ impl Github {
                 } else if status == 404 {
                     Ok(Default::default())
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status(status, &address, &body))
                 }
             }
             Ok((_, Err(e))) => Err(e),
@@ -83,16 +78,14 @@ impl Github {
         });
 
         match self
-            .make_generic_post_request(&request.client_id, address, body, module)
+            .make_generic_post_request(&request.client_id, address.clone(), body, module)
             .await
         {
-            Ok((status, Ok(_))) => {
+            Ok((status, Ok(body))) => {
                 if status == 201 {
                     Ok(0)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status(status, &address, &body))
                 }
             }
             Ok((_, Err(e))) => Err(e),

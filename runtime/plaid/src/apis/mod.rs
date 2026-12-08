@@ -202,8 +202,10 @@ impl ApiError {
             Self::GoogleDocsError(gcp::google_docs::GoogleDocsError::Reqwest(e)) => {
                 classify_reqwest_error(e)
             }
-            Self::GitHubError(github::GitHubError::UnexpectedStatusCode(s))
-            | Self::OktaError(okta::OktaError::UnexpectedStatusCode(s))
+            Self::GitHubError(github::GitHubError::UnexpectedStatusCode { status, .. }) => {
+                classify_status_code(*status)
+            }
+            Self::OktaError(okta::OktaError::UnexpectedStatusCode(s))
             | Self::SlackError(slack::SlackError::UnexpectedStatusCode(s))
             | Self::JiraError(jira::JiraError::UnexpectedStatusCode(s))
             | Self::SplunkError(splunk::SplunkError::UnexpectedStatusCode(s))

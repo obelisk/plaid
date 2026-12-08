@@ -7,10 +7,7 @@ use plaid_stl::github::{
 use serde::Serialize;
 
 use super::Github;
-use crate::{
-    apis::{github::GitHubError, ApiError},
-    loader::PlaidModule,
-};
+use crate::{apis::ApiError, loader::PlaidModule};
 
 use std::str::FromStr;
 
@@ -82,16 +79,14 @@ impl Github {
         let address = format!("/orgs/{org}/teams/{team_slug}/memberships/{user}");
 
         match self
-            .make_generic_delete_request::<&str>(&request.client_id, address, None, module)
+            .make_generic_delete_request::<&str>(&request.client_id, address.clone(), None, module)
             .await
         {
-            Ok((status, _)) => {
+            Ok((status, body)) => {
                 if status == 204 {
                     Ok(0)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status_from_result(status, &address, &body))
                 }
             }
             Err(e) => Err(e),
@@ -127,16 +122,14 @@ impl Github {
         let address = format!("/orgs/{org}/teams/{team_slug}/memberships/{user}");
 
         match self
-            .make_generic_put_request(&request.client_id, address, Some(&role), module)
+            .make_generic_put_request(&request.client_id, address.clone(), Some(&role), module)
             .await
         {
-            Ok((status, _)) => {
+            Ok((status, body)) => {
                 if status == 204 {
                     Ok(0)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status_from_result(status, &address, &body))
                 }
             }
             Err(e) => Err(e),
@@ -167,19 +160,17 @@ impl Github {
         match self
             .make_generic_put_request(
                 &request.client_id,
-                address,
+                address.clone(),
                 Some(&permission_payload),
                 module,
             )
             .await
         {
-            Ok((status, _)) => {
+            Ok((status, body)) => {
                 if status == 204 {
                     Ok(0)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status_from_result(status, &address, &body))
                 }
             }
             Err(e) => Err(e),
@@ -204,16 +195,14 @@ impl Github {
         let address = format!("/orgs/{org}/teams/{team_slug}/repos/{org}/{repo}");
 
         match self
-            .make_generic_delete_request::<&str>(&request.client_id, address, None, module)
+            .make_generic_delete_request::<&str>(&request.client_id, address.clone(), None, module)
             .await
         {
-            Ok((status, _)) => {
+            Ok((status, body)) => {
                 if status == 204 {
                     Ok(0)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status_from_result(status, &address, &body))
                 }
             }
             Err(e) => Err(e),
@@ -240,16 +229,14 @@ impl Github {
         let address = format!("/repos/{org}/{repo}/teams?per_page={per_page}&page={page}");
 
         match self
-            .make_generic_get_request(&request.client_id, address, module)
+            .make_generic_get_request(&request.client_id, address.clone(), module)
             .await
         {
             Ok((status, Ok(body))) => {
                 if status == 200 {
                     Ok(body)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status(status, &address, &body))
                 }
             }
             Ok((_, Err(e))) => Err(e),
