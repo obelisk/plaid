@@ -12,6 +12,8 @@ use crate::PlaidFunctionError;
 /// Request sent to the runtime to query a BigQuery table.
 #[derive(Deserialize, Serialize, Clone)]
 pub struct QueryTableRequest {
+    /// Identifier of the configured BigQuery client to use.
+    pub client_id: String,
     /// Dataset where `table` lives
     pub dataset: String,
     /// Name of the table to query
@@ -158,6 +160,10 @@ impl<'a> IntoIterator for &'a QueryTableResponse {
 
 /// Query a BigQuery table.
 ///
+/// `client_id` selects which configured BigQuery client to use. Plaid supports
+/// multiple BigQuery connections in the same runtime, so the client must be
+/// named explicitly.
+///
 /// `columns` must be non-empty. Specify exactly which columns you need;
 /// the runtime will reject requests that do not name at least one column.
 ///
@@ -168,6 +174,7 @@ impl<'a> IntoIterator for &'a QueryTableResponse {
 /// Pass `filter` to add a WHERE clause. Use [`Filter`] to build the condition
 /// tree — the runtime validates all identifiers and renders the SQL safely.
 pub fn query_table(
+    client_id: impl Display,
     dataset: impl Display,
     table: impl Display,
     columns: Vec<Column>,
@@ -179,6 +186,7 @@ pub fn query_table(
     }
 
     let params = QueryTableRequest {
+        client_id: client_id.to_string(),
         dataset: dataset.to_string(),
         table: table.to_string(),
         columns,

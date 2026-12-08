@@ -3,6 +3,8 @@ use serde::Deserialize;
 use bigquery::{BigQuery, BigQueryConfig};
 use google_docs::{GoogleDocs, GoogleDocsConfig};
 
+use super::ApiError;
+
 pub mod bigquery;
 pub mod google_docs;
 
@@ -21,24 +23,19 @@ pub struct Gcp {
 }
 
 impl Gcp {
-    pub async fn new(config: GcpConfig) -> Self {
-        let google_docs = match config.google_docs {
-            Some(conf) => Some(GoogleDocs::new(conf)),
-            None => None,
-        };
+    pub async fn new(config: GcpConfig) -> Result<Self, ApiError> {
+        let google_docs = config.google_docs.map(GoogleDocs::new);
 
         let bigquery = match config.bigquery {
-            Some(conf) => Some(
-                BigQuery::new(conf)
-                    .await
-                    .expect("Failed to initialize BigQuery client"),
-            ),
+            Some(conf) => Some(BigQuery::new(conf).await.map_err(|e| {
+                ApiError::ConfigurationError(format!("Failed to initialize BigQuery: {e}"))
+            })?),
             None => None,
         };
 
-        Gcp {
+        Ok(Gcp {
             google_docs,
             bigquery,
-        }
+        })
     }
 }
