@@ -235,22 +235,17 @@ impl Github {
         );
 
         match self
-            .make_get_request_with_headers(
-                &request.client_id,
-                address.clone(),
-                Some(headers),
-                module,
-            )
+            .make_get_request(&request.client_id, address.clone(), Some(headers), module)
             .await
         {
-            Ok((status, Ok(body))) => {
+            Ok((status, Ok(body), _)) => {
                 if status == 200 {
                     Ok(body)
                 } else {
                     Err(Self::unexpected_status(status, &address, &body))
                 }
             }
-            Ok((_, Err(e))) => Err(e),
+            Ok((_, Err(e), _)) => Err(e),
             Err(e) => Err(e),
         }
     }
