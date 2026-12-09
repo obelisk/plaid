@@ -8,6 +8,7 @@ use gcloud_bigquery::{
     },
     query::row::Row,
 };
+use google_cloud_auth::credentials::CredentialsFile;
 use plaid_stl::gcp::bigquery::{
     Column, ColumnFunction, Filter, FilterValue, Operator, QueryTableRequest, QueryTableResponse,
 };
@@ -50,6 +51,10 @@ pub enum BigQueryError {
     InvalidFilter(String),
     #[error("Module not permitted")]
     ModuleNotPermitted,
+    #[error("Unknown BigQuery client: {0}")]
+    UnknownClient(String),
+    #[error("No BigQuery clients configured")]
+    NoClientsConfigured,
 }
 
 /// The BigQuery type a column should be decoded into.
@@ -73,11 +78,23 @@ pub enum ColumnType {
     Boolean,
 }
 
+/// Top-level BigQuery configuration.
+///
+/// Plaid supports multiple BigQuery connections in the same runtime, so each
+/// connection is configured under a name and selected by modules at call time.
+#[derive(Deserialize)]
+pub struct BigQueryConfig {
+    /// Named BigQuery clients, keyed by the identifier modules use to select them.
+    clients: HashMap<String, BigQueryClientConfig>,
+}
+
+/// Configuration for a single named BigQuery client.
+///
 /// Mirrors the fields of a GCP service account JSON key file that are required
 /// to authenticate as a service account. Credentials are supplied inline in the
 /// Plaid config rather than via a key file on disk.
 #[derive(Deserialize)]
-pub struct BigQueryConfig {
+pub struct BigQueryClientConfig {
     /// GCP project ID (e.g. "my-gcp-project")
     project_id: String,
     /// Service account email (e.g. "my-sa@my-project.iam.gserviceaccount.com")
@@ -133,21 +150,70 @@ impl io::Write for CountWriter {
 
 /// BigQuery API wrapper for Plaid modules.
 ///
-/// Owns the BigQuery client plus the resolved project and
-/// runtime configuration needed to validate module access, build parameterized
-/// queries, and decode query results.
+/// Owns the named BigQuery clients plus the runtime configuration needed to
+/// validate module access, build parameterized queries, and decode query
+/// results.
 pub struct BigQuery {
+    /// Named BigQuery clients, keyed by the identifier modules use to select them.
+    clients: HashMap<String, BigQueryClient>,
+}
+
+/// A single initialized BigQuery client together with the configuration that
+/// governs how it may be used.
+struct BigQueryClient {
     /// BigQuery client used to submit queries.
     client: Client,
     /// GCP project ID used for BigQuery jobs.
     project_id: String,
-    /// Runtime configuration, including credentials, access rules, schema
-    /// hints, timeout, and response size limits.
-    config: BigQueryConfig,
+    /// Per-client configuration, including access rules, schema hints,
+    /// timeout, and response size limits.
+    config: BigQueryClientConfig,
 }
 
 impl BigQuery {
     pub async fn new(config: BigQueryConfig) -> Result<Self, BigQueryError> {
+        if config.clients.is_empty() {
+            return Err(BigQueryError::NoClientsConfigured);
+        }
+
+        let mut clients = HashMap::with_capacity(config.clients.len());
+        for (name, client_config) in config.clients {
+            let client = BigQueryClient::new(client_config).await?;
+            clients.insert(name, client);
+        }
+
+        Ok(BigQuery { clients })
+    }
+
+    /// Returns the named client, or an [`BigQueryError::UnknownClient`] error if
+    /// no client with that name is configured.
+    fn client(&self, client_id: &str) -> Result<&BigQueryClient, BigQueryError> {
+        self.clients
+            .get(client_id)
+            .ok_or_else(|| BigQueryError::UnknownClient(client_id.to_string()))
+    }
+
+    /// Deserializes a [`QueryTableRequest`] and dispatches it to the named
+    /// BigQuery client.
+    ///
+    /// Returns `BadRequest` if the payload is malformed and `UnknownClient` if
+    /// no client with the requested `client_id` is configured.
+    pub async fn query_table(
+        &self,
+        params: &str,
+        module: Arc<PlaidModule>,
+    ) -> Result<String, ApiError> {
+        let params =
+            serde_json::from_str::<QueryTableRequest>(params).map_err(|_| ApiError::BadRequest)?;
+
+        self.client(&params.client_id)?
+            .query_table(&params, module)
+            .await
+    }
+}
+
+impl BigQueryClient {
+    async fn new(config: BigQueryClientConfig) -> Result<Self, BigQueryError> {
         // Build a CredentialsFile JSON from our config fields
         let credentials_json = serde_json::json!({
             "type": "service_account",
@@ -158,10 +224,7 @@ impl BigQuery {
             "token_uri": TOKEN_URI,
         });
 
-        let credentials = google_cloud_auth::credentials::CredentialsFile::new_from_str(
-            &credentials_json.to_string(),
-        )
-        .await?;
+        let credentials = CredentialsFile::new_from_str(&credentials_json.to_string()).await?;
 
         let (client_config, resolved_project_id) =
             ClientConfig::new_with_credentials(credentials).await?;
@@ -174,7 +237,7 @@ impl BigQuery {
             .await
             .map_err(|e| BigQueryError::Client(e.to_string()))?;
 
-        Ok(BigQuery {
+        Ok(BigQueryClient {
             client,
             project_id,
             config,
@@ -186,25 +249,20 @@ impl BigQuery {
     ///
     /// # Flow
     ///
-    /// 1. Deserializes `params` into a [`ReadTableRequest`] (dataset, table,
-    ///    columns). Returns `BadRequest` if the payload is malformed.
-    /// 2. Calls [`build_query_request`][Self::build_query_request], which
+    /// 1. Calls [`build_query_request`][Self::build_query_request], which
     ///    enforces module permissions and validates all identifiers.
-    /// 3. Issues the query via the BigQuery client and drains the async
+    /// 2. Issues the query via the BigQuery client and drains the async
     ///    iterator into a `Vec` of rows.
-    /// 4. For each cell, looks up the column's [`ColumnType`] from the
+    /// 3. For each cell, looks up the column's [`ColumnType`] from the
     ///    configured schema (defaulting to `String` when absent) and calls
     ///    [`decode_column`] to produce the correct `serde_json::Value` variant.
-    /// 5. Wraps the rows in a [`QueryTableResponse`] and serializes to JSON.
-    pub async fn query_table(
+    /// 4. Wraps the rows in a [`QueryTableResponse`] and serializes to JSON.
+    async fn query_table(
         &self,
-        params: &str,
+        params: &QueryTableRequest,
         module: Arc<PlaidModule>,
     ) -> Result<String, ApiError> {
-        let params =
-            serde_json::from_str::<QueryTableRequest>(params).map_err(|_| ApiError::BadRequest)?;
-
-        let query_request = self.build_query_request(&module, &params)?;
+        let query_request = self.build_query_request(&module, params)?;
 
         let mut iter = self
             .client
