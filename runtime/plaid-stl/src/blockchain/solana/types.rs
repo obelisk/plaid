@@ -347,8 +347,6 @@ pub struct ConfirmTransactionRequest<'a> {
     pub cluster: Cluster,
     /// Base64-encoded, fully-signed transaction.
     pub transaction: Cow<'a, str>,
-    /// Base58-encoded signature over `transaction`
-    pub signature: UnvalidatedSignature,
     /// Polling behavior while waiting for the transaction to be confirmed
     pub options: ConfirmTransactionOptions,
 }

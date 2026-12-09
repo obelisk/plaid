@@ -484,14 +484,13 @@ pub fn get_signatures_for_address(
 /// Broadcasts a fully-signed transaction and polls until it reaches the
 /// configured commitment level.
 ///
-/// Returns the [`TransactionConfirmation`] describing the confirmed
-/// transaction. If the transaction is not confirmed within
+/// Returns the [`TransactionConfirmation`] describing the
+/// confirmed transaction. If the transaction is not confirmed within
 /// `options.max_poll_attempts` polls (spaced `options.poll_interval_ms` apart),
 /// an error is returned — the transaction may still be confirmed later, so
 /// callers should not blindly re-broadcast.
 pub fn confirm_transaction(
     transaction: impl AsRef<str>,
-    signature: UnvalidatedSignature,
     cluster: Cluster,
     options: ConfirmTransactionOptions,
 ) -> Result<TransactionConfirmation, PlaidFunctionError> {
@@ -501,7 +500,6 @@ pub fn confirm_transaction(
     let request = serialize_request(&ConfirmTransactionRequest {
         cluster,
         transaction: Cow::Borrowed(transaction.as_ref()),
-        signature,
         options,
     })?;
     let mut buffer = vec![0; RETURN_BUFFER_SIZE];

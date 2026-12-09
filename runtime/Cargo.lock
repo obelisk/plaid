@@ -4045,6 +4045,7 @@ dependencies = [
  "aws-sdk-sqs",
  "base64 0.13.1",
  "block-modes",
+ "bs58",
  "chrono",
  "clap",
  "cron",

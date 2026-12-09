@@ -21,7 +21,8 @@ use crate::{
                 ChainFamily,
             },
             solana::utils::{
-                build_get_signature_status_request, build_send_transaction_request, RpcMethods,
+                build_get_signature_status_request, build_send_transaction_request,
+                signature_from_transaction, RpcMethods,
             },
         },
         ApiError,
@@ -66,8 +67,8 @@ pub enum SolanaError {
         signature: String,
         err: serde_json::Value,
     },
-    /// The node returned a signature that does not match the one the caller
-    /// supplied for the transaction it broadcast.
+    /// The node returned a signature that does not match the one derived from
+    /// the transaction it broadcast.
     SignatureMismatch { expected: String, returned: String },
 }
 
@@ -511,12 +512,18 @@ impl BlockchainClient<Solana> {
         let ConfirmTransactionRequest {
             cluster,
             transaction,
-            signature,
             options,
         } = serde_json::from_str::<ConfirmTransactionRequest>(params)
             .map_err(BlockchainError::SerdeError)?;
 
         validate_poll_options(&module, &options)?;
+
+        // The signature is part of the transaction's wire format, so derive it
+        // rather than trusting the caller to supply a matching one.
+        let signature = signature_from_transaction(&transaction).map_err(|e| {
+            error!("Module [{module}] submitted an unparseable transaction: {e}");
+            ApiError::BadRequest
+        })?;
 
         // Broadcast transaction. An RPC-level error from the node is a
         // definitive rejection; transport-level failures are ambiguous (the node
@@ -539,8 +546,8 @@ impl BlockchainClient<Solana> {
                 }
 
                 // `sendTransaction` returns the signature of the transaction it
-                // accepted. It must match the one the caller supplied, otherwise
-                // we would poll for a transaction we never broadcast.
+                // accepted. It must match the one derived from the transaction,
+                // otherwise we would poll for a transaction we never broadcast.
                 if let Some(result) = response.result {
                     let returned: UnvalidatedSignature =
                         serde_json::from_value(result).map_err(BlockchainError::SerdeError)?;
