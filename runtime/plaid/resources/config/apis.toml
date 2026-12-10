@@ -368,22 +368,26 @@ rules_and_actions = { "some_rule.wasm"  = ["Encrypt", "Decrypt"] }
 # =============================================================================
 # BigQuery example configuration
 # =============================================================================
-# [apis.gcp.bigquery]
+# Plaid supports multiple BigQuery connections in the same runtime. Each
+# connection is configured under a name and selected by modules at call time
+# via the `client_id` argument of `gcp::bigquery::query_table`.
+#
+# [apis.gcp.bigquery.clients."my-bq-client"]
 # project_id = ""
 # client_email = ""
 # private_key_id = ""
 # private_key = """
 # <some-private-key>
 # """
-# timeout_ms = 30000   # optional, defaults to 50000
+# timeout_ms = 30000   # optional, defaults to 5000
 
 # # Read access map: module → dataset → list of permitted tables
-# [apis.gcp.bigquery.r."<some-module>.wasm"]
+# [apis.gcp.bigquery.clients."my-bq-client".r."<some-module>.wasm"]
 # "<some-dataset>" = ["table1", "table2"]
 
 # # Column type schemas: dataset → table → column → type
 # # Supported types: "string" | "integer" | "float" | "boolean"
 # # Columns not listed here default to "string".
-# [apis.gcp.bigquery.schemas."<some-dataset>"."table1"]
+# [apis.gcp.bigquery.clients."my-bq-client".schemas."<some-dataset>"."table1"]
 # column1 = "string"
 # colum2 = "float"

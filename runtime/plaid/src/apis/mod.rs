@@ -267,7 +267,7 @@ impl Api {
 
         #[cfg(feature = "gcp")]
         let gcp = match config.gcp {
-            Some(gcp) => Some(Gcp::new(gcp).await),
+            Some(gcp) => Some(Gcp::new(gcp).await?),
             _ => None,
         };
 
