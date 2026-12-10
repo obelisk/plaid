@@ -393,18 +393,16 @@ impl Github {
         // GitHub uses 404 both for "not a collaborator" and for resources the token
         // cannot see, so false should not be treated as proof the user is absent.
         match self
-            .make_generic_get_request(&request.client_id, address, module)
+            .make_generic_get_request(&request.client_id, address.clone(), module)
             .await
         {
-            Ok((status, Ok(_))) => {
+            Ok((status, Ok(body))) => {
                 if status == 204 {
                     Ok(true)
                 } else if status == 404 {
                     Ok(false)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status(status, &address, &body))
                 }
             }
             Ok((_, Err(e))) => Err(e),
@@ -430,16 +428,14 @@ impl Github {
         let address = format!("/repos/{owner}/{repo}/collaborators/{user}/permission");
 
         match self
-            .make_generic_get_request(&request.client_id, address, module)
+            .make_generic_get_request(&request.client_id, address.clone(), module)
             .await
         {
             Ok((status, Ok(body))) => {
                 if status == 200 {
                     Ok(body)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status(status, &address, &body))
                 }
             }
             Ok((_, Err(e))) => Err(e),
@@ -473,16 +469,14 @@ impl Github {
         let address = format!("/repos/{owner}/{repo}/invitations?per_page={per_page}&page={page}");
 
         match self
-            .make_generic_get_request(&request.client_id, address, module)
+            .make_generic_get_request(&request.client_id, address.clone(), module)
             .await
         {
             Ok((status, Ok(body))) => {
                 if status == 200 {
                     Ok(body)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status(status, &address, &body))
                 }
             }
             Ok((_, Err(e))) => Err(e),
@@ -510,16 +504,14 @@ impl Github {
         let body = json!({ "permissions": permissions });
 
         match self
-            .make_generic_patch_request(&request.client_id, address, Some(&body), module)
+            .make_generic_patch_request(&request.client_id, address.clone(), Some(&body), module)
             .await
         {
             Ok((status, Ok(body))) => {
                 if status == 200 {
                     Ok(body)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status(status, &address, &body))
                 }
             }
             Ok((_, Err(e))) => Err(e),
@@ -545,10 +537,10 @@ impl Github {
         let address = format!("/repos/{owner}/{repo}/invitations/{invitation_id}");
 
         match self
-            .make_generic_delete_request::<&str>(&request.client_id, address, None, module)
+            .make_generic_delete_request::<&str>(&request.client_id, address.clone(), None, module)
             .await
         {
-            Ok((status, _)) => {
+            Ok((status, body)) => {
                 // GitHub uses 404 both for an invitation that is already gone (e.g. accepted
                 // or declined) and for resources the token cannot see, so we report it as
                 // "not deleted" rather than as a failure.
@@ -557,9 +549,7 @@ impl Github {
                 } else if status == 404 {
                     Ok(0)
                 } else {
-                    Err(ApiError::GitHubError(GitHubError::UnexpectedStatusCode(
-                        status,
-                    )))
+                    Err(Self::unexpected_status_from_result(status, &address, &body))
                 }
             }
             Err(e) => Err(e),
