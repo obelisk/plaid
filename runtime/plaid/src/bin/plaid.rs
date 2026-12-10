@@ -11,7 +11,7 @@ use plaid::{
         CachingMode, ConfigurationWithRoles, GetMode, PostResponseMode, ResponseMode,
         WebhookConfig, WebhookServerConfiguration,
     },
-    loader::PlaidModule,
+    loader::ModuleRegistry,
     logging::Logger,
     *,
 };
@@ -101,7 +101,7 @@ async fn post_handler(
     body: impl Stream<Item = Result<impl Buf, warp::Error>> + Unpin + Send + Sync,
     headers: HeaderMap,
     webhooks: HashMap<String, WebhookConfig>,
-    modules: Arc<HashMap<String, Arc<PlaidModule>>>,
+    modules: Arc<ModuleRegistry>,
     exec: Arc<Executor>,
 ) -> warp::reply::Response {
     // The status code we'll return. Defaults to 200, but is bumped to 429 if the
@@ -160,7 +160,7 @@ async fn post_handler(
             PostResponseMode::Slack => {
                 Some(PostResponseAction::Slack(slack_challenge(&message.data)))
             }
-            PostResponseMode::Rule(name) => match modules.get(name) {
+            PostResponseMode::Rule(name) => match modules.get_module(name) {
                 Some(rule) => {
                     let (response_sender, response_receiver) = tokio::sync::oneshot::channel();
                     let mut response_message = message.create_duplicate();
@@ -525,18 +525,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     info!("Loading all the modules");
-    // Load all the modules that form our Nanoservices and Plaid rules
-    let modules = Arc::new(
-        loader::load(&config.loading, storage.clone())
-            .await
-            .map_err(|_| Errors::FailedToLoadModules)?,
-    );
-    let modules_by_name = Arc::new(modules.get_modules());
+    // Load all the modules that form our Nanoservices and Plaid rules.
+    //
+    // The registry is the live handle used by executor threads and webhook
+    // handlers. Boot loading still populates it from `module_dir`, exactly as
+    // before; if hot reload is configured, a background task may replace the
+    // snapshot later.
+    let modules = loader::load(&config.loading, storage.clone())
+        .await
+        .map_err(|_| Errors::FailedToLoadModules)?;
+    let modules = Arc::new(ModuleRegistry::new(modules));
 
     let modules_and_logtypes = modules.get_module_logtypes();
 
     let cache = Cache::new(modules_and_logtypes, config.cache).await?;
     let cache = Arc::new(cache);
+
+    // Optionally start the hot-reload task. The task is built before it is
+    // spawned so configuration or client-construction errors fail startup
+    // instead of looking like an unexpected background task exit.
+    let hot_reload_task = match config.loading.hot_reload.clone() {
+        Some(hot_reload) => {
+            loader::start_hot_reload(
+                hot_reload,
+                config.loading.clone(),
+                modules.clone(),
+                storage.clone(),
+                Some(cache.clone()),
+                cancellation_token.clone(),
+            )
+            .await?
+        }
+        None => None,
+    };
 
     // Print information about the threads we are starting
     info!(
@@ -585,7 +606,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // requests for handling some configured get requests.
     let (executor, executor_threads) = Executor::new(
         exec_thread_pools.clone(),
-        modules.get_channels(),
+        modules.clone(),
         api,
         storage,
         Some(cache),
@@ -608,7 +629,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let webhooks = config.webhooks.clone();
             let exec = executor.clone();
-            let post_modules = modules_by_name.clone();
+            // Use the live registry, not a boot-time name map. This is what
+            // makes newly reloaded response rules visible to webhook requests.
+            let post_modules = modules.clone();
             let post_route = warp::post()
                 .and(path!("webhook" / String))
                 .and(warp::body::stream())
@@ -630,10 +653,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .and(warp::body::stream())
                 .and(warp::header::headers_cloned())
                 .and(with(webhook_config.clone()))
-                .and(with(modules_by_name.clone()))
+                .and(with(modules.clone()))
                 .and(with(get_cache.clone()))
                 .and(with(webhook_server_get_log_sender.clone()))
-                .and_then(|webhook: String, query: HashMap<String, String>, body, headers: HeaderMap, webhook_config: Arc<WebhookServerConfiguration>, modules: Arc<HashMap<String, Arc<PlaidModule>>>, get_cache: Arc<RwLock<HashMap<String, (u64, String)>>>, log_sender: MessageSender| async move {
+                .and_then(|webhook: String, query: HashMap<String, String>, body, headers: HeaderMap, webhook_config: Arc<WebhookServerConfiguration>, modules: Arc<ModuleRegistry>, get_cache: Arc<RwLock<HashMap<String, (u64, String)>>>, log_sender: MessageSender| async move {
                     if let Some(webhook_configuration) = webhook_config.webhooks.get(&webhook) {
                         match &webhook_configuration.get_mode {
                             // Note that CacheMode is elided here as there is no caching for static data
@@ -660,7 +683,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             // kind of reponse significantly more complex.
                             Some(GetMode{ response_mode: ResponseMode::Rule(name), caching_mode}) => {
                                 // Ensure that the rule configured to generated the GET response actually exists
-                                let rule = if let Some(rule) = modules.get(name) {
+                                let rule = if let Some(rule) = modules.get_module(name) {
                                     rule
                                 } else {
                                     warn!("Got a get request to {webhook} but the rule [{name}] configured to handle it does not exist");
@@ -839,6 +862,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("Waiting for server tasks to shutdown...");
     while let Some(result) = server_tasks.join_next().await {
         log_join_result("webhook server", result);
+    }
+
+    // The hot-reload task observes the same cancellation token. Await it before
+    // tearing down the logger so a final reload cannot log after shutdown.
+    if let Some(task) = hot_reload_task {
+        info!("Waiting for hot reload task to shutdown...");
+        if let Err(e) = task.await {
+            error!("Hot reload task failed during shutdown: {e}");
+        }
     }
 
     // Drop every Sender<Message> so worker threads exit once the queues drain.

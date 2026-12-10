@@ -29,13 +29,35 @@ pub fn check_module_signatures(
                     warn!("Bad entry in signature directory for {filename} - skipping. Error: {e}")
                 }).ok()
             })
+            .filter_map(|signature| match read_in_signature(signature) {
+                Ok(signature) => Some(signature),
+                Err(e) => {
+                    error!("Failed to read signature for {filename}. Error: {e}");
+                    None
+                }
+            })
             .collect::<Vec<_>>();
 
-    // If the number of available signature files does not exceed the required count,
+    check_module_signature_material(signing, filename, module_bytes, &module_signatures)
+}
+
+/// Verify a module against detached signature strings supplied by a caller.
+///
+/// Hot reloaded modules are compiled from bytes fetched over the network rather
+/// than from a directory on disk, so they cannot use the filesystem-based
+/// signature loader above. The manifest carries the detached SSH signatures and
+/// this function applies exactly the same verification rules as boot loading.
+pub(crate) fn check_module_signature_material(
+    signing: &ModuleSigningConfiguration,
+    filename: &str,
+    module_bytes: &[u8],
+    module_signatures: &[String],
+) -> Result<(), Errors> {
+    // If the number of available signatures does not meet the required count,
     // return an error immediately to avoid unnecessary processing.
     if module_signatures.len() < signing.signatures_required {
         return Err(Errors::NotEnoughValidSignatures(
-            0,
+            module_signatures.len(),
             signing.signatures_required,
         ));
     }
@@ -47,14 +69,13 @@ pub fn check_module_signatures(
     // We use a HashSet here to ensure that we don't allow the same key to produce multiple valid signatures
     let mut valid_signatures = HashSet::new();
     for signature in module_signatures {
-        let pubkey =
-            match verify_signature_file(signature, module_hash, &signing.signature_namespace) {
-                Ok(pk) => pk,
-                Err(e) => {
-                    error!("Failed to verify signature for {filename}. Error: {e}");
-                    continue;
-                }
-            };
+        let pubkey = match verify_signature(signature, module_hash, &signing.signature_namespace) {
+            Ok(pk) => pk,
+            Err(e) => {
+                error!("Failed to verify signature for {filename}. Error: {e}");
+                continue;
+            }
+        };
 
         // If the provided signature wasn't from an authorized signer, log occurrence
         // and continue processing signature files
@@ -84,17 +105,15 @@ pub fn check_module_signatures(
     ))
 }
 
-/// Verifies a signature file against a module's hash and ensures it is signed by an authorized signer.
-fn verify_signature_file(
-    signature_path: DirEntry,
+/// Verifies a detached signature string against a module's hash.
+fn verify_signature(
+    signature: &str,
     module_hash: &[u8],
     namespace: &str,
 ) -> Result<PublicKey, Errors> {
-    let signature = read_in_signature(signature_path)?;
-
     // Parse and validate the signature.
     let ssh_signature =
-        SshSignature::from_armored_string(&signature).map_err(|e| Errors::SigningError(e))?;
+        SshSignature::from_armored_string(signature).map_err(Errors::SigningError)?;
 
     let pubkey = ssh_signature.pubkey.clone();
 
@@ -105,7 +124,7 @@ fn verify_signature_file(
         namespace,
         Some(pubkey),
     )
-    .map_err(|e| Errors::SigningError(e))?;
+    .map_err(Errors::SigningError)?;
 
     Ok(verified.signature.pubkey)
 }

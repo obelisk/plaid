@@ -80,6 +80,16 @@ pub trait CacheProvider {
     ) -> Result<Option<String>, CacheError>;
     /// Get a value from the cache, if present.
     async fn get(&self, namespace: &str, key: &str) -> Result<Option<String>, CacheError>;
+
+    /// Ensure a namespace exists for a module.
+    ///
+    /// Boot-time loading creates all namespaces eagerly. Hot reloading can add
+    /// rules after startup, so the reload path calls this method before swapping
+    /// in a new snapshot. Backends that do not need eager namespace creation can
+    /// keep the default no-op implementation.
+    async fn ensure_module(&self, _namespace: &str, _log_type: &str) -> Result<(), CacheError> {
+        Ok(())
+    }
 }
 
 impl Cache {
@@ -125,6 +135,19 @@ impl Cache {
     ) -> Result<Option<String>, CacheError> {
         self.cache
             .get(&namespace.to_string(), &key.to_string())
+            .await
+    }
+
+    /// Ensure a cache namespace exists for a module that was hot-added after
+    /// boot. Existing namespaces are left untouched so their contents survive a
+    /// rule replacement.
+    pub async fn ensure_module(
+        &self,
+        namespace: impl Display,
+        log_type: impl Display,
+    ) -> Result<(), CacheError> {
+        self.cache
+            .ensure_module(&namespace.to_string(), &log_type.to_string())
             .await
     }
 }
