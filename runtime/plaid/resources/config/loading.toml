@@ -153,3 +153,43 @@ default = "Unlimited"
 authorized_signers = ["{plaid-secret{public-key}}"]
 signatures_required = 1
 panic_on_invalid_signature = true
+
+# Optional hot reloading. Omit this section to keep the historical behaviour:
+# rules are loaded only from `module_dir` at boot.
+#
+# [loading.hot_reload]
+# enabled = true
+# interval_seconds = 300
+# startup_jitter_seconds = 30
+#
+# [loading.hot_reload.source]
+# type = "s3"
+# bucket = "my-plaid-rules-bucket"
+# manifest_key = "plaid-rules/main/manifest.json"
+# blob_prefix = "plaid-rules"
+#
+# [loading.hot_reload.source.authentication]
+#
+# [loading.hot_reload.signature]
+# type = "kms"
+# key_id = "<kms-key-id>"
+#
+# Alternatively, verify signatures locally with a pinned public key.
+# Algorithms: ecdsa_p384_sha384, rsa_pkcs1_sha256/384/512,
+# rsa_pss_sha256/384/512. RSA keys must be 2048-4096 bits.
+# The value may be PEM, base64 DER SubjectPublicKeyInfo, or hex DER;
+# ECDSA keys may also be a SEC1 point.
+#
+# [loading.hot_reload.signature]
+# type = "public_key"
+# algorithm = "ecdsa_p384_sha384"
+# public_key = "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE..."
+#
+# For local development, use a local manifest and disable signature checks:
+#
+# [loading.hot_reload.source]
+# type = "local"
+# manifest_path = "../compiled_modules/manifest.json"
+#
+# [loading.hot_reload.signature]
+# type = "none"

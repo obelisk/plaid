@@ -1,4 +1,5 @@
 mod errors;
+mod hot_reload;
 mod limits;
 mod signing;
 mod utils;
@@ -17,6 +18,12 @@ use std::sync::{Arc, RwLock};
 
 use futures_util::stream::{self, StreamExt};
 
+#[cfg(feature = "aws")]
+pub use hot_reload::S3SourceConfiguration;
+pub use hot_reload::{
+    start_hot_reload, HotReloadConfiguration, HotReloadError, LocalSourceConfiguration,
+    ManifestSignatureConfiguration, PublicKeyAlgorithm, ReloadSourceConfiguration,
+};
 pub use utils::cost_function;
 use utils::{
     get_module_computation_limit, get_module_page_count, get_module_persistent_storage_limit,
@@ -85,7 +92,7 @@ impl Display for LimitValue {
 }
 
 /// Limit imposed on some resource which also supports Unlimited
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct LimitableAmount {
     /// The limit's default value
     default: LimitValue,
@@ -98,7 +105,7 @@ pub struct LimitableAmount {
 }
 
 /// The compiler backend to use for the modules
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CompilerBackend {
     /// Use the Cranelift compiler backend
@@ -110,7 +117,7 @@ pub enum CompilerBackend {
 }
 
 /// Configuration for loading Plaid modules
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Configuration {
     /// Where to load modules from
     pub module_dir: String,
@@ -173,6 +180,13 @@ pub struct Configuration {
     /// Defaults to `true` if not provided.
     #[serde(default = "default_panic_on_load_failure")]
     pub panic_on_module_load_failure: bool,
+    /// Optional hot-reload configuration. When omitted, Plaid only loads the
+    /// modules present in `module_dir` at boot and never replaces them.
+    ///
+    /// This is intentionally optional so existing deployments keep their
+    /// current behaviour without any configuration changes.
+    #[serde(default)]
+    pub hot_reload: Option<HotReloadConfiguration>,
 }
 
 fn default_panic_on_load_failure() -> bool {
@@ -209,7 +223,7 @@ where
 }
 
 /// This structure defines the parameters required to validate signatures for modules.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct ModuleSigningConfiguration {
     /// A list of authorized signer key fingerprints.
     ///
@@ -312,6 +326,11 @@ pub struct PlaidModule {
     pub name: String,
     /// The logtype the module operates on
     pub logtype: String,
+    /// SHA-256 digest of the module bytes, as lowercase hexadecimal.
+    ///
+    /// This is the content identity of the module and is used to decide
+    /// whether a hot-reload candidate actually differs from the loaded one.
+    pub digest: String,
     /// The compiled WASM module
     pub module: Module,
     /// The WASM engine used to run the module
@@ -321,8 +340,8 @@ pub struct PlaidModule {
     /// The maximum number of memory pages allowed to be mapped for the module
     pub page_limit: u32,
     /// The number of bytes the module is currently saving in persistent storage
-    /// 
-    /// `None` when the module is not using any storage APIs 
+    ///
+    /// `None` when the module is not using any storage APIs
     pub storage_current: Option<Arc<RwLock<u64>>>,
     /// The maximum number of bytes the module can save in persistent storage
     pub storage_limit: LimitValue,
@@ -360,7 +379,7 @@ impl PlaidModule {
     ///
     /// Storage byte counts are initialized to zero; call [`Self::log_load_info`] after applying
     /// storage size from the backing store.
-    fn compile(
+    pub(crate) fn compile(
         filename: &str,
         computation_amount: &LimitedAmount,
         memory_page_count: &LimitedAmount,
@@ -370,6 +389,14 @@ impl PlaidModule {
         test_mode: bool,
         compiler_backend: &CompilerBackend,
     ) -> Result<Self, Errors> {
+        // Compute the content identity before the bytes are consumed by Wasmer.
+        // Keeping this on the module lets the hot-reload path cheaply detect
+        // unchanged rules without recomputing hashes on every poll.
+        let digest = hex::encode(ring::digest::digest(
+            &ring::digest::SHA256,
+            module_bytes.as_slice(),
+        ));
+
         // Get the computation limit for the module
         let computation_limit =
             get_module_computation_limit(computation_amount, &filename, log_type);
@@ -443,6 +470,7 @@ impl PlaidModule {
         Ok(Self {
             name: filename.to_string(),
             logtype: log_type.to_string(),
+            digest,
             module,
             engine,
             computation_limit,
@@ -456,7 +484,7 @@ impl PlaidModule {
         })
     }
 
-    fn log_load_info(&self) {
+    pub(crate) fn log_load_info(&self) {
         let storage_info = match self.storage_limit {
             LimitValue::Unlimited => "Unlimited".to_string(),
             LimitValue::Limited(limit) => {
@@ -492,11 +520,47 @@ pub struct PlaidModules {
 }
 
 impl PlaidModules {
+    /// Build an immutable module snapshot from already-compiled modules.
+    ///
+    /// Both boot loading and hot reload use this constructor so the two paths
+    /// produce exactly the same channel/module indexing. Constructing a new
+    /// snapshot and swapping it into a [`ModuleRegistry`] is what makes reloads
+    /// atomic from the executor's point of view.
+    pub fn from_arcs(modules: Vec<Arc<PlaidModule>>) -> Self {
+        let mut snapshot = Self::default();
+
+        for module in modules {
+            let logtype = module.logtype.clone();
+            let name = module.name.clone();
+
+            snapshot
+                .channels
+                .entry(logtype)
+                .or_default()
+                .push(module.clone());
+            snapshot.modules.insert(name, module);
+        }
+
+        snapshot
+    }
+
+    /// Build an immutable module snapshot from owned modules.
+    pub fn from_modules(modules: Vec<PlaidModule>) -> Self {
+        Self::from_arcs(modules.into_iter().map(Arc::new).collect())
+    }
+
     /// All of the modules are `Arc`s so this should be relatively inexpensive. Generally
     /// this is used for the executor to handle logs coming in and processing them through
     /// the correct channel of modules.
     pub fn get_channels(&self) -> HashMap<String, Vec<Arc<PlaidModule>>> {
         self.channels.clone()
+    }
+
+    /// Return the modules registered for a log type, or `None` if no rule
+    /// handles that log type. This borrows from the snapshot, avoiding a clone
+    /// on the hot path.
+    pub fn get_channel(&self, log_type: &str) -> Option<&[Arc<PlaidModule>]> {
+        self.channels.get(log_type).map(Vec::as_slice)
     }
 
     /// All of the modules are `Arc`s so this should be relatively inexpensive. Generally this
@@ -521,6 +585,57 @@ impl PlaidModules {
     }
 }
 
+/// Live, swappable handle to the currently loaded rules.
+///
+/// Execution threads and webhook handlers hold an `Arc<ModuleRegistry>` for
+/// their entire lifetime. Each message takes a cheap snapshot of the current
+/// [`PlaidModules`] and then uses that snapshot consistently. A hot reload
+/// builds a complete replacement snapshot and swaps it in with a short write
+/// lock; in-flight messages keep the old snapshot alive until they finish.
+pub struct ModuleRegistry {
+    current: RwLock<Arc<PlaidModules>>,
+}
+
+impl ModuleRegistry {
+    /// Create a registry from the modules loaded at boot.
+    pub fn new(modules: PlaidModules) -> Self {
+        Self {
+            current: RwLock::new(Arc::new(modules)),
+        }
+    }
+
+    /// Get the current immutable snapshot.
+    ///
+    /// The returned `Arc` pins this generation for as long as the caller holds
+    /// it. This is intentional: an in-flight invocation must keep using the
+    /// modules it started with even if a reload happens concurrently.
+    pub fn snapshot(&self) -> Arc<PlaidModules> {
+        self.current
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Replace the current snapshot atomically.
+    pub fn replace(&self, modules: PlaidModules) {
+        let mut current = self
+            .current
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *current = Arc::new(modules);
+    }
+
+    /// Look up a single module by filename in the current snapshot.
+    pub fn get_module(&self, name: &str) -> Option<Arc<PlaidModule>> {
+        self.snapshot().get_module(name)
+    }
+
+    /// Get the module name to log type mapping from the current snapshot.
+    pub fn get_module_logtypes(&self) -> HashMap<String, String> {
+        self.snapshot().get_module_logtypes()
+    }
+}
+
 /// Maximum number of concurrent storage namespace byte-size lookups during module load.
 const MAX_STORAGE_LOOKUP_CONCURRENCY: usize = 10;
 
@@ -528,12 +643,13 @@ const MAX_STORAGE_LOOKUP_CONCURRENCY: usize = 10;
 ///
 /// Lookups run with bounded concurrency to avoid overwhelming the storage backend. Each byte count
 /// is written straight into its own module. Modules with unlimited storage are skipped since they
-/// never consult their byte count. Modules whose lookup fails are dropped (or the whole
-/// load panics) according to `config.panic_on_module_load_failure`.
-async fn populate_storage_sizes(
+/// never consult their byte count. Modules whose lookup fails are dropped, or cause a panic when
+/// `panic_on_failure` is true. Hot reload always passes `false` so a storage hiccup keeps the
+/// previous rule version alive instead of terminating the runtime.
+pub(crate) async fn populate_storage_sizes(
     modules: Vec<PlaidModule>,
     storage: Arc<Storage>,
-    config: &Configuration,
+    panic_on_failure: bool,
 ) -> Vec<PlaidModule> {
     stream::iter(modules.into_iter().map(|module| {
         let storage = storage.clone();
@@ -556,7 +672,7 @@ async fn populate_storage_sizes(
                     Some(module)
                 }
                 Err(e) => {
-                    if config.panic_on_module_load_failure {
+                    if panic_on_failure {
                         panic!(
                             "Module [{}] failed to look up namespace byte size: {e}",
                             module.name
@@ -583,7 +699,6 @@ pub async fn load(config: &Configuration, storage: Arc<Storage>) -> Result<Plaid
     let module_paths = fs::read_dir(config.module_dir.clone())
         .unwrap()
         .collect::<Vec<_>>();
-    let mut modules = PlaidModules::default();
     let byte_secrets = read_and_configure_secrets(&config.secrets);
 
     match config.compiler_backend {
@@ -631,24 +746,9 @@ pub async fn load(config: &Configuration, storage: Arc<Storage>) -> Result<Plaid
                 }
             }
 
-            let type_ = if let Some(type_) = config.log_type_overrides.get(&filename) {
-                type_.to_string()
-            } else {
-                let type_: Vec<&str> = filename.split('_').collect();
-                type_[0].to_string()
-            };
-
-            let filename_without_ext = filename.trim_end_matches(".wasm");
-            if !config.log_type_overrides.contains_key(&filename) && filename_without_ext != type_ {
-                warn!(
-                    "Module [{filename}] assigned log type [{type_}] (inferred from first segment before '_'). \
-                     If you expected log type [{filename_without_ext}], add to [loading.log_type_overrides]: \
-                     \"{filename}\" = \"{filename_without_ext}\""
-                );
-            }
-
+            let type_ = module_log_type(config, &filename);
             let test_mode = config.test_mode && !config.test_mode_exemptions.contains(&filename);
-            
+
             let mut plaid_module = match PlaidModule::compile(
                 &filename,
                 &config.computation_amount,
@@ -677,7 +777,7 @@ pub async fn load(config: &Configuration, storage: Arc<Storage>) -> Result<Plaid
                 .map(PersistentResponse::new);
 
             plaid_module.persistent_response = persistent_response;
-            plaid_module.secrets = byte_secrets.get(&type_).map(|x| x.clone());
+            plaid_module.secrets = byte_secrets.get(&type_).cloned();
             plaid_module.accessory_data = module_accessory_data(config, &plaid_module.name, &type_);
 
             info!("Finished loading module [{filename}]");
@@ -689,30 +789,48 @@ pub async fn load(config: &Configuration, storage: Arc<Storage>) -> Result<Plaid
     // module, so these lookups are performed concurrently rather than one at a time. With the
     // default in-memory backend there is nothing to count, so every module keeps its default of
     // zero.
-    let loaded_modules = populate_storage_sizes(loaded_modules, storage.clone(), config).await;
+    let loaded_modules = populate_storage_sizes(
+        loaded_modules,
+        storage.clone(),
+        config.panic_on_module_load_failure,
+    )
+    .await;
 
-    for module in loaded_modules {
+    for module in &loaded_modules {
         module.log_load_info();
-
-        let type_ = module.logtype.clone();
-        let filename = module.name.clone();
-        let plaid_module = Arc::new(module);
-
-        if let Some(mods) = modules.channels.get_mut(&type_) {
-            mods.push(plaid_module.clone());
-        } else {
-            modules.channels.insert(type_, vec![plaid_module.clone()]);
-        }
-
-        modules.modules.insert(filename, plaid_module);
     }
 
-    Ok(modules)
+    Ok(PlaidModules::from_modules(loaded_modules))
+}
+
+/// Determine the log type for a module filename.
+///
+/// A configured `log_type_override` always wins. Otherwise we keep the
+/// historical Plaid behaviour: the log type is the first underscore-separated
+/// segment of the filename.
+pub(crate) fn module_log_type(config: &Configuration, filename: &str) -> String {
+    let type_ = if let Some(type_) = config.log_type_overrides.get(filename) {
+        type_.to_string()
+    } else {
+        let type_: Vec<&str> = filename.split('_').collect();
+        type_[0].to_string()
+    };
+
+    let filename_without_ext = filename.trim_end_matches(".wasm");
+    if !config.log_type_overrides.contains_key(filename) && filename_without_ext != type_ {
+        warn!(
+            "Module [{filename}] assigned log type [{type_}] (inferred from first segment before '_'). \
+             If you expected log type [{filename_without_ext}], add to [loading.log_type_overrides]: \
+             \"{filename}\" = \"{filename_without_ext}\""
+        );
+    }
+
+    type_
 }
 
 /// Read the loading configuration and some data about the module, and return the optional
 /// accessory data that the module will have access to.
-fn module_accessory_data(
+pub(crate) fn module_accessory_data(
     config: &Configuration,
     filename: &str,
     logtype: &str,

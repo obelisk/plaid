@@ -23,7 +23,7 @@ pub mod storage;
 
 /// Defines methods to authenticate to AWS with
 #[cfg(feature = "aws")]
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(untagged)]
 pub enum AwsAuthentication {
     ApiKey {

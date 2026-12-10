@@ -343,6 +343,7 @@ pub mod tests {
         Arc::new(PlaidModule {
             name: name.to_string(),
             logtype: "test".to_string(),
+            digest: String::new(),
             module: m,
             engine: engine.into(),
             computation_limit: 0,
