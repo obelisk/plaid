@@ -6,11 +6,14 @@ use std::fmt::Display;
 pub use utils::{parse_basic_rpc_response, parse_detailed_rpc_response, EvmError};
 
 use crate::{
-    blockchain::evm::types::{
-        BasicRpcResponse, BlockTag, ChainId, ConfirmTransactionOptions, ConfirmTransactionRequest,
-        DetailedRpcResponse, EstimateGasRequest, EthCallRequest, GetAddressMetadataRequest,
-        GetBlockRequest, GetFeeHistoryRequest, GetGasPriceRequest, GetLogsRequest,
-        GetTransactionRequest, TransactionReceipt,
+    blockchain::{
+        evm::types::{
+            BasicRpcResponse, BlockTag, ChainId, ConfirmTransactionRequest, DetailedRpcResponse,
+            EstimateGasRequest, EthCallRequest, GetAddressMetadataRequest, GetBlockRequest,
+            GetFeeHistoryRequest, GetGasPriceRequest, GetLogsRequest, GetTransactionRequest,
+            TransactionReceipt,
+        },
+        ConfirmTransactionOptions,
     },
     PlaidFunctionError,
 };

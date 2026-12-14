@@ -3,6 +3,8 @@ use std::borrow::Cow;
 use std::fmt::{self, Display};
 use std::str::FromStr;
 
+use crate::blockchain::ConfirmTransactionOptions;
+
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum Cluster {
     Mainnet,
@@ -337,4 +339,104 @@ pub struct GetSignaturesForAddressRequest<'a> {
     pub address: Cow<'a, UnvalidatedPubkey>,
     /// Maximum number of signatures to return (RPC default is 1000).
     pub limit: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ConfirmTransactionRequest<'a> {
+    /// Target cluster.
+    pub cluster: Cluster,
+    /// Base64-encoded, fully-signed transaction.
+    pub transaction: Cow<'a, str>,
+    /// Polling behavior while waiting for the transaction to be confirmed
+    pub options: ConfirmTransactionOptions,
+}
+
+/// The commitment (consistency) level applied to a Solana RPC call.
+///
+/// Ordered from weakest to strongest, so a status satisfies a commitment when
+/// it is greater than or equal to it.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Commitment {
+    Processed,
+    #[default]
+    Confirmed,
+    Finalized,
+}
+
+impl Commitment {
+    /// `getBlock` and `getSignaturesForAddress` reject `processed` (a Solana RPC
+    /// constraint), so floor `processed` to `confirmed` for those calls. `confirmed`
+    /// and `finalized` pass through unchanged.
+    pub fn block_safe(self) -> Self {
+        match self {
+            Self::Processed => Self::Confirmed,
+            other => other,
+        }
+    }
+
+    /// Whether a reported signature status satisfies this commitment level.
+    ///
+    /// A status without an explicit `confirmationStatus` never satisfies a
+    /// commitment: the cluster has not told us what level it reached.
+    pub fn is_reached_by(self, status: &SignatureStatus) -> bool {
+        status
+            .confirmation_status
+            .is_some_and(|reached| reached >= self)
+    }
+}
+
+/// The status of a single transaction signature, as reported by
+/// `getSignatureStatuses`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SignatureStatus {
+    /// Slot the transaction was processed in.
+    pub slot: u64,
+    /// Confirmed blocks since the transaction was processed; `None` once the
+    /// transaction is rooted (finalized).
+    pub confirmations: Option<u64>,
+    /// On-chain error, if the transaction failed.
+    pub err: Option<serde_json::Value>,
+    /// Program-level status (`{"Ok": null}` or `{"Err": ...}`).
+    pub status: serde_json::Value,
+    /// Confirmation level reached. Absent only for statuses the cluster has
+    /// not yet assigned one to.
+    #[serde(rename = "confirmationStatus")]
+    pub confirmation_status: Option<Commitment>,
+}
+
+/// The result of `confirm_transaction`: the signature that was
+/// broadcast and the status it reached within the poll budget.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TransactionConfirmation {
+    /// Signature of the confirmed transaction.
+    pub signature: UnvalidatedSignature,
+    /// Status reported by the cluster.
+    pub status: SignatureStatus,
+}
+
+/// The `context` of a Solana JSON-RPC response.
+///
+/// Present on responses whose result depends on cluster state, so the caller
+/// can tell which slot the answer was evaluated against.
+#[derive(Clone, Debug, Deserialize)]
+pub struct RpcResponseContext {
+    /// Slot the response was evaluated at.
+    pub slot: u64,
+    /// API version of the node that served the response, if reported.
+    #[serde(rename = "apiVersion")]
+    pub api_version: Option<String>,
+}
+
+/// The `result` of a `getSignatureStatuses` call.
+///
+/// Solana wraps the status array in a `context`/`value` envelope rather than
+/// returning the array directly.
+#[derive(Clone, Debug, Deserialize)]
+pub struct SignatureStatusesResult {
+    /// Slot the statuses were evaluated at.
+    pub context: RpcResponseContext,
+    /// One entry per requested signature, `null` while the cluster has not
+    /// seen that signature.
+    pub value: Vec<Option<SignatureStatus>>,
 }
