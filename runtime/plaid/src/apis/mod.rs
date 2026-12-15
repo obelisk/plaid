@@ -19,6 +19,8 @@ mod validators;
 pub mod web;
 pub mod yubikey;
 
+use std::sync::Arc;
+
 #[cfg(feature = "aws")]
 use crate::apis::aws::kms::KmsErrors;
 use crate::apis::blockchain::{Blockchain, BlockchainConfig, BlockchainError};
@@ -60,7 +62,6 @@ use self::rustica::{Rustica, RusticaConfig};
 use crate::apis::cryptography::{Cryptography, CryptographyConfig};
 use crate::metrics::MetricsHandle;
 use metrics::ApiMetrics;
-use std::sync::Arc;
 
 /// All the APIs that Plaid can use
 pub struct Api {
@@ -252,8 +253,9 @@ impl Api {
         config: ApiConfigs,
         metrics: Option<Arc<MetricsHandle>>,
     ) -> Result<Self, ApiError> {
-        let metrics = metrics.map(|handle| Arc::new(ApiMetrics::register(&handle)));
-
+        let api_metrics = metrics
+            .as_ref()
+            .map(|handle| Arc::new(ApiMetrics::register(handle)));
         let cryptography = match config.cryptography {
             Some(cryptography) => Some(Cryptography::new(cryptography)),
             _ => None,
@@ -287,7 +289,7 @@ impl Api {
         };
 
         let github = match config.github {
-            Some(gh) => Some(Github::new(gh)?),
+            Some(gh) => Some(Github::with_metrics(gh, metrics.as_deref())?),
             _ => None,
         };
 
@@ -352,7 +354,7 @@ impl Api {
             runtime: Runtime::new().map_err(|e| {
                 ApiError::CouldNotInstatiateRuntime(format!("Failed to create runtime: {e}"))
             })?,
-            metrics,
+            metrics: api_metrics,
             #[cfg(feature = "aws")]
             aws,
             #[cfg(feature = "gcp")]
