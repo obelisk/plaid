@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock, Weak},
 };
 
 use async_trait::async_trait;
@@ -65,6 +65,18 @@ pub struct Config {
 pub struct Storage {
     database: Box<dyn StorageProvider + Send + Sync>,
     pub shared_dbs: Option<HashMap<String, SharedDb>>,
+    /// Byte counters shared by every live rule version that writes to a
+    /// namespace.
+    ///
+    /// A rule's filename is its storage namespace, but a rule can have more than
+    /// one version alive at a time: in-flight invocations keep their module
+    /// loaded across a hot reload, and a rule can be removed and re-added while
+    /// an older version is still running. Accounting therefore belongs to the
+    /// namespace, not to a compiled module. The values are weak so a counter
+    /// disappears once no loaded version references it, which lets a re-added
+    /// rule start from a counter initialised from the backing store instead of
+    /// inheriting an orphaned one.
+    storage_counters: Mutex<HashMap<String, Weak<RwLock<u64>>>>,
 }
 
 /// Errors encountered while trying to use Plaid's persistent storage.
@@ -197,6 +209,7 @@ impl Storage {
         Self {
             database: Box::new(InMemoryDb::new().unwrap()),
             shared_dbs: None,
+            storage_counters: Mutex::new(HashMap::new()),
         }
     }
 
@@ -231,7 +244,37 @@ impl Storage {
         Ok(Storage {
             database,
             shared_dbs,
+            storage_counters: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Return the byte counter for a storage namespace.
+    ///
+    /// Every live version of a rule writing to the same namespace receives the
+    /// same counter, so a version that is still running after a reload cannot
+    /// spend the limit twice or drive a delete below zero.
+    ///
+    /// The second element is `true` when no live version holds a counter for
+    /// this namespace yet, which tells the caller it is safe (and necessary) to
+    /// initialise the counter from the backing store: there is nothing in flight
+    /// whose increments a recount could race with.
+    pub(crate) fn storage_counter(&self, namespace: &str) -> (Arc<RwLock<u64>>, bool) {
+        let mut counters = self
+            .storage_counters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // Forget counters that no loaded module references any more so the map
+        // does not grow with every removed rule.
+        counters.retain(|_, counter| counter.strong_count() > 0);
+
+        if let Some(counter) = counters.get(namespace).and_then(Weak::upgrade) {
+            return (counter, false);
+        }
+
+        let counter = Arc::new(RwLock::new(0));
+        counters.insert(namespace.to_string(), Arc::downgrade(&counter));
+        (counter, true)
     }
 
     pub async fn insert(
@@ -306,4 +349,39 @@ async fn init_shared_db(
         used_storage: Arc::new(RwLock::new(used_storage)),
     };
     Ok((db_name, db))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_versions_share_one_storage_counter() {
+        let storage = Storage::new_in_memory();
+
+        let (first, fresh) = storage.storage_counter("rule.wasm");
+        assert!(fresh);
+
+        // A version that is still running after a reload shares the counter.
+        let (second, fresh) = storage.storage_counter("rule.wasm");
+        assert!(!fresh);
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Once every version is gone, a re-added rule must start from a counter
+        // that is initialised from the backing store again.
+        drop(first);
+        drop(second);
+        let (_third, fresh) = storage.storage_counter("rule.wasm");
+        assert!(fresh);
+    }
+
+    #[test]
+    fn storage_counters_are_scoped_per_namespace() {
+        let storage = Storage::new_in_memory();
+
+        let (a, _) = storage.storage_counter("a.wasm");
+        let (b, _) = storage.storage_counter("b.wasm");
+
+        assert!(!Arc::ptr_eq(&a, &b));
+    }
 }

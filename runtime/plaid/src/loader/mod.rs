@@ -639,26 +639,41 @@ impl ModuleRegistry {
 /// Maximum number of concurrent storage namespace byte-size lookups during module load.
 const MAX_STORAGE_LOOKUP_CONCURRENCY: usize = 10;
 
-/// Concurrently populate each module's current storage byte usage from the backing store.
+/// Concurrently bind modules to their namespace's storage counter and, when no
+/// other version of the rule is live, initialise that counter from the backing store.
 ///
-/// Lookups run with bounded concurrency to avoid overwhelming the storage backend. Each byte count
-/// is written straight into its own module. Modules with unlimited storage are skipped since they
-/// never consult their byte count. Modules whose lookup fails are dropped, or cause a panic when
-/// `panic_on_failure` is true. Hot reload always passes `false` so a storage hiccup keeps the
-/// previous rule version alive instead of terminating the runtime.
+/// Lookups run with bounded concurrency to avoid overwhelming the storage backend. The
+/// counter belongs to the storage namespace, so every live version of a rule shares one
+/// counter: a module that is replaced, or removed and re-added, while an older version is
+/// still running cannot end up with a second counter for the same bytes. The backing-store
+/// lookup only runs when the module is the only live holder of the counter, because a
+/// recount would otherwise race with in-flight writes. Modules with unlimited storage skip
+/// the lookup since they never consult their byte count. Modules whose lookup fails are
+/// dropped, or cause a panic when `panic_on_failure` is true. Hot reload always passes
+/// `false` so a storage hiccup keeps the previous rule version alive instead of terminating
+/// the runtime.
 pub(crate) async fn populate_storage_sizes(
     modules: Vec<PlaidModule>,
     storage: Arc<Storage>,
     panic_on_failure: bool,
 ) -> Vec<PlaidModule> {
-    stream::iter(modules.into_iter().map(|module| {
+    stream::iter(modules.into_iter().map(|mut module| {
         let storage = storage.clone();
         async move {
-            let Some(counter) = &module.storage_current else {
+            if module.storage_current.is_none() {
                 return Some(module)
-            };
+            }
 
-            if module.storage_limit == LimitValue::Unlimited {
+            // Bind the module to the counter owned by its namespace, so every
+            // live version of the rule reports against the same accounting.
+            let (counter, fresh) = storage.storage_counter(&module.name);
+            module.storage_current = Some(counter.clone());
+
+            // Counting the bytes already in storage is only meaningful when no
+            // other version of the rule is running: otherwise the recount races
+            // with in-flight writes and can lose their increments. A shared
+            // counter already tracks those writes.
+            if !fresh || module.storage_limit == LimitValue::Unlimited {
                 return Some(module)
             }
 

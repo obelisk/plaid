@@ -38,6 +38,7 @@ pub fn insert(
     };
 
     let namespace = env_data.module.name.clone();
+    let handle = env_data.cache_handle.clone();
 
     let key = match safely_get_string(&memory_view, key_buf, key_buf_len) {
         Ok(s) => s,
@@ -64,7 +65,13 @@ pub fn insert(
 
     // Perform a blocking cache put
     let fut = async move {
-        match cache.put(&namespace, &key, &value).await {
+        let result = match &handle {
+            Some(handle) => handle.put(&key, &value).await,
+            // Backends without pinned namespaces keep resolving by name.
+            None => cache.put(&namespace, &key, &value).await,
+        };
+
+        match result {
             Ok(Some(previous_value)) => {
                 match safely_write_data_back(
                     &memory_view,
@@ -134,6 +141,7 @@ pub fn get(
     };
 
     let namespace = env_data.module.name.clone();
+    let handle = env_data.cache_handle.clone();
 
     let key = match safely_get_string(&memory_view, key_buf, key_buf_len) {
         Ok(s) => s,
@@ -145,7 +153,13 @@ pub fn get(
 
     // Perform a blocking cache get
     let fut = async move {
-        match cache.get(&namespace, &key).await {
+        let result = match &handle {
+            Some(handle) => handle.get(&key).await,
+            // Backends without pinned namespaces keep resolving by name.
+            None => cache.get(&namespace, &key).await,
+        };
+
+        match result {
             Ok(Some(value)) => {
                 match safely_write_data_back(
                     &memory_view,

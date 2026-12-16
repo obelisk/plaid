@@ -1166,23 +1166,9 @@ impl Reloader {
             new_pr.data = old_pr.data.clone();
         }
 
-        // A replacement rule must keep accounting into the same counter as the
-        // generation it replaces. In-flight invocations still hold the old module
-        // and keep updating its counter, so a fresh counter would let the two
-        // generations spend the limit twice, and a delete on the replacement
-        // could subtract bytes it never counted (underflowing the counter).
-        //
-        // Sharing is enough: the counter already tracks every write to the
-        // namespace, and re-reading the namespace size here would race with
-        // in-flight writes and could lose their increments. Only genuinely new
-        // rules need the backing-store lookup that initialises a counter.
-        if module.storage_current.is_some() {
-            if let Some(counter) = old.and_then(|old| old.storage_current.clone()) {
-                module.storage_current = Some(counter);
-                return Ok(module);
-            }
-        }
-
+        // Storage accounting belongs to the namespace and is shared by every
+        // live version of the rule, including versions that are still running
+        // from before a reload, so a replacement never gets a second counter.
         let mut modules = populate_storage_sizes(vec![module], self.storage.clone(), false).await;
         modules.pop().ok_or_else(|| {
             HotReloadError::Storage(format!(

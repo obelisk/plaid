@@ -14,8 +14,9 @@ Hot reload replaces compiled `.wasm` rules while Plaid is running. It is disable
 - A complete replacement `PlaidModules` snapshot is built and atomically swapped into the registry.
 - Executor threads take one registry snapshot per message, so a message's fan-out uses one rule generation.
 - In-flight executions keep their old module `Arc` alive.
-- A replacement keeps using the storage counter of the generation it replaces, so in-flight invocations and the new generation share one view of namespace usage.
-- Rules absent from a validated manifest are removed, and their cache namespace is retired.
+- Storage byte accounting and the cache namespace are owned by the rule's namespace, not by a compiled module, and are shared by every live version of the rule. A replacement, or a rule removed and re-added while an older version is still running, cannot end up with a second counter or a second cache.
+- Each invocation pins its cache namespace when it starts, so retiring or replacing a rule mid-invocation does not empty the cache underneath a running rule.
+- Rules absent from a validated manifest are removed, their cache namespace is retired, and the storage counter is dropped once no live version references it.
 - If a module fails to download, verify, or compile, its previous version remains active.
 - A reload with failures is retried on the next poll. The cached manifest digest is cleared on a partial install, so republishing a previously applied manifest is re-applied instead of being skipped.
 - If a manifest would remove all rules, a warning is logged before the empty snapshot is applied.

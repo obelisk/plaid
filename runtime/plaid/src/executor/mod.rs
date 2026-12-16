@@ -3,7 +3,7 @@ pub mod thread_pools;
 
 use crate::apis::Api;
 
-use crate::cache::Cache;
+use crate::cache::{Cache, CacheHandle};
 use crate::functions::{
     create_bindgen_externref_xform, create_bindgen_placeholder, link_functions_to_module, LinkError,
 };
@@ -199,6 +199,10 @@ pub struct Env {
     pub storage: Arc<Storage>,
     // A handle to the cache system if one is configured
     pub cache: Option<Arc<Cache>>,
+    // A pinned handle to this rule's cache namespace, taken once when the
+    // invocation starts. Retiring or replacing the rule meanwhile cannot pull
+    // the namespace out from under a running invocation.
+    pub cache_handle: Option<CacheHandle>,
     // A sender to the external logging system
     pub external_logging_system: Logger,
     /// Memory for host-guest communication
@@ -350,12 +354,20 @@ fn prepare_for_execution(
     // for this message only.
     let mut store = Store::new(plaid_module.engine.clone());
 
+    // Pin the cache namespace for the whole invocation. The handle is resolved
+    // once so every cache call in this invocation uses the same namespace, even
+    // if the rule is removed or replaced while it runs.
+    let cache_handle = cache
+        .as_ref()
+        .and_then(|cache| cache.namespace(&plaid_module.name, &plaid_module.logtype));
+
     let env = Env {
         module: plaid_module.clone(),
         message: message.create_duplicate(),
         api: api.clone(),
         storage,
         cache: cache.clone(),
+        cache_handle,
         external_logging_system: els.clone(),
         memory: None,
         response,

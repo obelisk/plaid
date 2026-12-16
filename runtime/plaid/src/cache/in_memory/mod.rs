@@ -83,6 +83,20 @@ fn new_module_cache(config: &LimitedAmount, module: &str, logtype: &str) -> Modu
 }
 
 #[async_trait]
+impl super::NamespaceCache for AsyncRwLock<LruCache<String, String>> {
+    async fn put(&self, key: &str, value: &str) -> Result<Option<String>, CacheError> {
+        Ok(self
+            .write()
+            .await
+            .put(key.to_string(), value.to_string()))
+    }
+
+    async fn get(&self, key: &str) -> Result<Option<String>, CacheError> {
+        Ok(self.write().await.get(key).cloned())
+    }
+}
+
+#[async_trait]
 impl super::CacheProvider for InMemoryCache {
     async fn put(
         &self,
@@ -113,16 +127,61 @@ impl super::CacheProvider for InMemoryCache {
         Ok(())
     }
 
+    fn namespace(&self, namespace: &str, log_type: &str) -> Option<super::CacheHandle> {
+        let namespace: super::CacheHandle = self.get_or_create_cache(namespace, log_type);
+        Some(namespace)
+    }
+
     async fn retire_module(&self, namespace: &str) -> Result<(), CacheError> {
-        // Dropping the map entry is enough. An invocation that already looked the
-        // namespace up holds its own `Arc`, so it keeps the same LRU for the rest
-        // of its execution, while anything starting after this point gets a fresh,
-        // empty namespace instead of data written by the removed rule.
+        // Only the name mapping is dropped. Invocations that are already running
+        // hold their namespace handle, so they keep their state and any late
+        // writes land in a namespace nothing resolves to again.
         let mut caches = self
             .caches
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         caches.remove(namespace);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::CacheProvider;
+    use crate::loader::LimitedAmount;
+
+    fn cache() -> InMemoryCache {
+        InMemoryCache::new(
+            HashMap::new(),
+            crate::cache::Config {
+                cache_entries: LimitedAmount {
+                    default: 10,
+                    log_type: HashMap::new(),
+                    module_overrides: HashMap::new(),
+                },
+                backend: None,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn retiring_a_namespace_keeps_live_handles_usable() {
+        let cache = cache();
+        let handle = cache.namespace("rule.wasm", "test").unwrap();
+        handle.put("k", "v").await.unwrap();
+
+        // Retirement drops the name mapping only.
+        cache.retire_module("rule.wasm").await.unwrap();
+
+        // The invocation that already holds the handle keeps its state...
+        assert_eq!(handle.get("k").await.unwrap().as_deref(), Some("v"));
+        handle.put("late", "value").await.unwrap();
+
+        // ...and its late writes cannot resurrect the namespace for a rule that
+        // is added again later.
+        let fresh = cache.namespace("rule.wasm", "test").unwrap();
+        assert_eq!(fresh.get("k").await.unwrap(), None);
+        assert_eq!(fresh.get("late").await.unwrap(), None);
     }
 }

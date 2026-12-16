@@ -3,7 +3,7 @@ pub mod redis;
 
 pub mod in_memory;
 
-use std::{collections::HashMap, fmt::Display};
+use std::{collections::HashMap, fmt::Display, sync::Arc};
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -68,6 +68,25 @@ impl std::fmt::Display for CacheError {
 
 impl std::error::Error for CacheError {}
 
+/// A handle to one cache namespace, pinned for the lifetime of an invocation.
+///
+/// Host calls used to resolve the namespace by rule name on every `get`/`put`,
+/// which made a namespace impossible to retire safely: dropping it while an
+/// invocation was still running would empty the cache underneath that
+/// invocation, and a late write would bring the namespace back. Resolving a
+/// handle once per invocation fixes that, because the invocation keeps using the
+/// namespace it started with no matter what happens to the name mapping.
+#[async_trait]
+pub trait NamespaceCache {
+    /// Insert a value, returning the previous value if there was one.
+    async fn put(&self, key: &str, value: &str) -> Result<Option<String>, CacheError>;
+    /// Get a value, if present.
+    async fn get(&self, key: &str) -> Result<Option<String>, CacheError>;
+}
+
+/// A pinned cache namespace, as returned by [`CacheProvider::namespace`].
+pub type CacheHandle = Arc<dyn NamespaceCache + Send + Sync>;
+
 /// Defines the basic methods that all cache providers must offer.
 #[async_trait]
 pub trait CacheProvider {
@@ -91,12 +110,24 @@ pub trait CacheProvider {
         Ok(())
     }
 
+    /// Resolve a pinned handle for a namespace, creating it if needed.
+    ///
+    /// Callers hold on to the returned handle for as long as they need the
+    /// namespace, which is what makes retiring a namespace safe. Backends that
+    /// cannot pin a namespace return `None` and keep being reached through
+    /// [`CacheProvider::get`] and [`CacheProvider::put`].
+    fn namespace(&self, _namespace: &str, _log_type: &str) -> Option<CacheHandle> {
+        None
+    }
+
     /// Retire the namespace of a module that a hot reload removed.
     ///
-    /// Implementations must tolerate in-flight work: a handle already obtained
-    /// for the namespace stays valid for the rest of the invocation, while later
-    /// accesses start from an empty namespace. Backends that do not need
-    /// lifecycle management can keep the default no-op implementation.
+    /// This drops the provider's mapping from the name to the namespace.
+    /// Invocations already running are unaffected: they hold a handle obtained
+    /// from [`CacheProvider::namespace`] and keep using it. A rule that is
+    /// re-added later starts from an empty namespace instead of inheriting the
+    /// removed rule's values. Backends that do not need lifecycle management can
+    /// keep the default no-op implementation.
     async fn retire_module(&self, _namespace: &str) -> Result<(), CacheError> {
         Ok(())
     }
@@ -164,5 +195,15 @@ impl Cache {
     /// Retire the cache namespace of a rule that a hot reload removed.
     pub async fn retire_module(&self, namespace: impl Display) -> Result<(), CacheError> {
         self.cache.retire_module(&namespace.to_string()).await
+    }
+
+    /// Resolve a pinned handle for a module's cache namespace.
+    ///
+    /// Invocations should take their handle once, when they start, and use it
+    /// for every cache operation. That keeps their cache state stable even if
+    /// the rule is removed or replaced while they are still running.
+    pub fn namespace(&self, namespace: impl Display, log_type: impl Display) -> Option<CacheHandle> {
+        self.cache
+            .namespace(&namespace.to_string(), &log_type.to_string())
     }
 }
