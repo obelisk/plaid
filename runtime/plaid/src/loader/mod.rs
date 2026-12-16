@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::fs::{self};
 use std::net::SocketAddr;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use futures_util::stream::{self, StreamExt};
 
@@ -42,6 +42,7 @@ use wasmer::sys::Cranelift;
 use wasmer::{sys::BaseTunables, Engine, Module, Pages};
 use wasmer_middlewares::Metering;
 
+use crate::cache::{Cache, CacheHandle};
 use crate::functions::is_known_api_function;
 use crate::storage::Storage;
 
@@ -343,6 +344,13 @@ pub struct PlaidModule {
     ///
     /// `None` when the module is not using any storage APIs
     pub storage_current: Option<Arc<RwLock<u64>>>,
+    /// The cache namespace of this compiled generation of the rule.
+    ///
+    /// Pinned once when the module is loaded and inherited by every invocation of
+    /// this generation, so retiring or replacing the rule cannot swap the
+    /// namespace under a message that took an older snapshot. Empty when the
+    /// configured cache backend cannot pin namespaces.
+    pub cache: Arc<OnceLock<CacheHandle>>,
     /// The maximum number of bytes the module can save in persistent storage
     pub storage_limit: LimitValue,
     /// Any additional data the module is given at loading time
@@ -475,6 +483,7 @@ impl PlaidModule {
             engine,
             computation_limit,
             storage_current,
+            cache: Default::default(),
             storage_limit,
             page_limit,
             accessory_data: None,
@@ -583,6 +592,32 @@ impl PlaidModules {
             .map(|(name, module)| (name.to_string(), module.logtype.clone()))
             .collect()
     }
+
+    /// Pin a cache namespace to every module that does not have one yet.
+    ///
+    /// Pinning happens once, when the rule generation is loaded, so an
+    /// invocation keeps using the namespace that belongs to its generation even
+    /// if the rule is retired or replaced before the invocation starts.
+    pub fn pin_cache_handles(&self, cache: &Cache) {
+        for module in self.modules.values() {
+            pin_cache_handle(module, cache);
+        }
+    }
+}
+
+/// Pin a module's cache namespace, if the backend can supply one.
+///
+/// `OnceLock` makes this idempotent: a module keeps the namespace it was first
+/// given, which is what lets a replacement deliberately share the namespace of
+/// the generation it replaces.
+fn pin_cache_handle(module: &PlaidModule, cache: &Cache) {
+    if module.cache.get().is_some() {
+        return;
+    }
+
+    if let Some(handle) = cache.namespace(&module.name, &module.logtype) {
+        let _ = module.cache.set(handle);
+    }
 }
 
 /// Live, swappable handle to the currently loaded rules.
@@ -633,6 +668,11 @@ impl ModuleRegistry {
     /// Get the module name to log type mapping from the current snapshot.
     pub fn get_module_logtypes(&self) -> HashMap<String, String> {
         self.snapshot().get_module_logtypes()
+    }
+
+    /// Pin a cache namespace to every module in the current snapshot.
+    pub fn pin_cache_handles(&self, cache: &Cache) {
+        self.snapshot().pin_cache_handles(cache);
     }
 }
 
@@ -882,4 +922,96 @@ pub(crate) fn module_accessory_data(
     }
 
     accessory_data
+}
+
+#[cfg(test)]
+mod cache_pin_tests {
+    use super::*;
+    use crate::cache::CacheBackend;
+    use wasmer::{
+        sys::{Cranelift, EngineBuilder},
+        Module, Store,
+    };
+
+    // A stub module, just enough to be compiled and wrapped in a PlaidModule.
+    fn test_module(name: &str) -> Arc<PlaidModule> {
+        let store = Store::default();
+        let wasm = &[
+            0, 97, 115, 109, // \0ASM - magic
+            1, 0, 0, 0, //  0x01 - version
+        ];
+        let engine = EngineBuilder::new(Cranelift::default());
+        let module = Module::new(&store, wasm).unwrap();
+
+        Arc::new(PlaidModule {
+            name: name.to_string(),
+            logtype: "test".to_string(),
+            digest: String::new(),
+            module,
+            engine: engine.into(),
+            computation_limit: 0,
+            page_limit: 0,
+            storage_current: Default::default(),
+            cache: Default::default(),
+            storage_limit: LimitValue::Unlimited,
+            accessory_data: Default::default(),
+            secrets: Default::default(),
+            persistent_response: Default::default(),
+            test_mode: true,
+        })
+    }
+
+    async fn test_cache() -> Cache {
+        Cache::new(
+            HashMap::new(),
+            crate::cache::Config {
+                cache_entries: LimitedAmount {
+                    default: 10,
+                    log_type: HashMap::new(),
+                    module_overrides: HashMap::new(),
+                },
+                backend: Some(CacheBackend::InMemory),
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn pinning_a_cache_handle_is_idempotent() {
+        let cache = test_cache().await;
+        let module = test_module("rule.wasm");
+        let modules = PlaidModules::from_arcs(vec![module.clone()]);
+
+        modules.pin_cache_handles(&cache);
+        let handle = module.cache.get().cloned().unwrap();
+        handle.put("k", "v").await.unwrap();
+
+        // Pinning again must not replace the namespace the generation owns.
+        modules.pin_cache_handles(&cache);
+        assert!(Arc::ptr_eq(&handle, module.cache.get().unwrap()));
+        assert_eq!(handle.get("k").await.unwrap().as_deref(), Some("v"));
+    }
+
+    #[tokio::test]
+    async fn a_retired_generation_keeps_its_handle_but_a_new_one_starts_empty() {
+        let cache = test_cache().await;
+
+        let old = test_module("rule.wasm");
+        PlaidModules::from_arcs(vec![old.clone()]).pin_cache_handles(&cache);
+        let old_handle = old.cache.get().cloned().unwrap();
+        old_handle.put("k", "v").await.unwrap();
+
+        cache.retire_module("rule.wasm").await.unwrap();
+
+        // A message still holding the retired generation keeps its cache.
+        assert_eq!(old_handle.get("k").await.unwrap().as_deref(), Some("v"));
+
+        // The generation that replaces it starts from an empty namespace.
+        let new = test_module("rule.wasm");
+        PlaidModules::from_arcs(vec![new.clone()]).pin_cache_handles(&cache);
+        let new_handle = new.cache.get().cloned().unwrap();
+        assert!(!Arc::ptr_eq(&old_handle, &new_handle));
+        assert_eq!(new_handle.get("k").await.unwrap(), None);
+    }
 }

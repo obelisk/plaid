@@ -354,12 +354,11 @@ fn prepare_for_execution(
     // for this message only.
     let mut store = Store::new(plaid_module.engine.clone());
 
-    // Pin the cache namespace for the whole invocation. The handle is resolved
-    // once so every cache call in this invocation uses the same namespace, even
-    // if the rule is removed or replaced while it runs.
-    let cache_handle = cache
-        .as_ref()
-        .and_then(|cache| cache.namespace(&plaid_module.name, &plaid_module.logtype));
+    // Pin the cache namespace this invocation will use. The module carries the
+    // namespace of its generation, so a message dispatched from an older
+    // snapshot keeps the cache it started with even if the rule was retired in
+    // the meantime.
+    let cache_handle = plaid_module.cache.get().cloned();
 
     let env = Env {
         module: plaid_module.clone(),

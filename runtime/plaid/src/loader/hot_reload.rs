@@ -596,7 +596,9 @@ impl Fetcher {
                 manifest_key,
                 ..
             } => fetch_s3_object(client, bucket, manifest_key, max_bytes).await,
-            Self::Local { manifest_path } => read_limited_file(manifest_path, max_bytes),
+            Self::Local { manifest_path } => {
+                read_limited_file_async(manifest_path.clone(), max_bytes).await
+            }
         }
     }
 
@@ -629,7 +631,7 @@ impl Fetcher {
                     HotReloadError::Configuration("manifest has no parent directory".to_string())
                 })?;
                 let path = resolve_local_path(base, blob);
-                read_limited_file(&path, max_bytes)
+                read_limited_file_async(path, max_bytes).await
             }
         }
     }
@@ -645,6 +647,9 @@ fn resolve_local_path(base: &Path, value: impl AsRef<Path>) -> PathBuf {
 }
 
 /// Read a file, refusing to allocate beyond `max_bytes`.
+///
+/// Blocking: only call this from a blocking thread, either through
+/// [`read_limited_file_async`] or from inside `spawn_blocking`.
 fn read_limited_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, HotReloadError> {
     let file = std::fs::File::open(path).map_err(|e| {
         HotReloadError::Download(format!("could not open [{}]: {e}", path.display()))
@@ -668,6 +673,21 @@ fn read_limited_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, HotReload
         )));
     }
     Ok(bytes)
+}
+
+/// Read a limited local file without blocking the async runtime.
+///
+/// A local blob can be up to `max_module_bytes`, and reading it synchronously
+/// would occupy a runtime worker for the whole read, stalling webhook handling,
+/// data generators, and the reload task's own cancellation branch. The size
+/// limit is enforced inside the blocking closure.
+async fn read_limited_file_async(
+    path: PathBuf,
+    max_bytes: usize,
+) -> Result<Vec<u8>, HotReloadError> {
+    tokio::task::spawn_blocking(move || read_limited_file(&path, max_bytes))
+        .await
+        .map_err(|e| HotReloadError::Internal(format!("local file read task failed: {e}")))?
 }
 
 #[cfg(feature = "aws")]
@@ -900,7 +920,7 @@ impl Reloader {
                     }
                     None => PathBuf::from(format!("{}.sig", manifest_path.display())),
                 };
-                read_limited_file(&signature_path, self.config.max_manifest_bytes)?
+                read_limited_file_async(signature_path, self.config.max_manifest_bytes).await?
             }
         };
 
@@ -1040,20 +1060,6 @@ impl Reloader {
 
         let snapshot = PlaidModules::from_arcs(next_modules);
 
-        // Ensure the cache knows about newly added rules. Existing rules already
-        // have an entry from boot (or from a previous reload), so this is a cheap
-        // no-op for them.
-        if let Some(cache) = &self.cache {
-            for module in snapshot.get_modules().values() {
-                if let Err(e) = cache.ensure_module(&module.name, &module.logtype).await {
-                    warn!(
-                        "Could not ensure cache namespace for rule [{}]: {e}",
-                        module.name
-                    );
-                }
-            }
-        }
-
         let module_count = snapshot.get_modules().len();
         self.registry.replace(snapshot);
 
@@ -1164,6 +1170,21 @@ impl Reloader {
             old.and_then(|old| old.persistent_response.as_ref()),
         ) {
             new_pr.data = old_pr.data.clone();
+        }
+
+        // Pin the cache namespace to this generation. A replacement inherits the
+        // namespace of the version it replaces so its cache survives the reload;
+        // a rule that is added or re-added takes whatever the provider currently
+        // maps to its name, which is a fresh namespace when the previous one was
+        // retired.
+        let inherited = old.and_then(|old| old.cache.get().cloned());
+        let handle = inherited.or_else(|| {
+            self.cache
+                .as_ref()
+                .and_then(|cache| cache.namespace(&entry.name, &module.logtype))
+        });
+        if let Some(handle) = handle {
+            let _ = module.cache.set(handle);
         }
 
         // Storage accounting belongs to the namespace and is shared by every

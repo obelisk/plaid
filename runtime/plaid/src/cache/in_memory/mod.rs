@@ -106,8 +106,8 @@ impl super::CacheProvider for InMemoryCache {
     ) -> Result<Option<String>, CacheError> {
         // A known module already has its namespace from boot. For modules added
         // by hot reload, fall back to creating it lazily. The reload path
-        // normally calls `ensure_module` first so the namespace gets the
-        // correct log-type/module capacity override.
+        // normally pins the handle first so the namespace gets the correct
+        // log-type/module capacity override.
         let module_cache = self.get_or_create_cache(namespace, namespace);
         let result = module_cache
             .write()
@@ -120,11 +120,6 @@ impl super::CacheProvider for InMemoryCache {
         let module_cache = self.get_or_create_cache(namespace, namespace);
         let result = module_cache.write().await.get(&key.to_string()).cloned();
         Ok(result)
-    }
-
-    async fn ensure_module(&self, namespace: &str, log_type: &str) -> Result<(), CacheError> {
-        self.get_or_create_cache(namespace, log_type);
-        Ok(())
     }
 
     fn namespace(&self, namespace: &str, log_type: &str) -> Option<super::CacheHandle> {

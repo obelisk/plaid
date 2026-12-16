@@ -541,6 +541,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cache = Cache::new(modules_and_logtypes, config.cache).await?;
     let cache = Arc::new(cache);
 
+    // Pin each boot module's cache namespace before any executor starts. An
+    // invocation then always uses the namespace of the rule generation it was
+    // dispatched from, even if the rule is retired before the invocation begins.
+    modules.pin_cache_handles(&cache);
+
     // Optionally start the hot-reload task. The task is built before it is
     // spawned so configuration or client-construction errors fail startup
     // instead of looking like an unexpected background task exit.
