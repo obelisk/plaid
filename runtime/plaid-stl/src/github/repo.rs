@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     github::{
         CreateOrUpdateFileRequest, FetchFileCustomMediaType, FetchFileRequest, GithubApiWrapper,
-        RepositoryCollaborator, RepositoryCustomProperty, SbomResponse,
+        RepositoryCollaborator, RepositoryCollaboratorPermission, RepositoryCustomProperty,
+        RepositoryInvitation, RepositoryInvitationPermission, SbomResponse,
     },
     PlaidFunctionError,
 };
@@ -282,6 +283,361 @@ pub fn get_all_repository_collaborators_detailed(
     }
 
     Ok(collaborators)
+}
+
+/// Parameters sent to the runtime when checking a repository collaborator or
+/// getting their permissions.
+#[derive(Deserialize, Serialize)]
+pub struct RepoCollaboratorParams {
+    /// The account owner of the repository. The name is not case sensitive.
+    pub owner: String,
+    /// The name of the repository without the .git extension. The name is not case sensitive.
+    pub repo: String,
+    /// The GitHub username of the collaborator.
+    pub user: String,
+}
+
+/// Check whether a user is a collaborator on a repository.
+///
+/// For organization-owned repositories, GitHub counts as collaborators not only outside
+/// collaborators, but also organization members with access through direct grants, team
+/// memberships or default organization permissions, as well as organization owners.
+///
+/// A `false` result can also mean the repository or user does not exist, or is not
+/// visible to the configured GitHub client. Use `get_repo_collaborator_permission` when
+/// that distinction matters, as it returns an error in those cases.
+///
+/// Bot logins such as `dependabot[bot]` are not valid usernames here and return an error.
+///
+/// See https://docs.github.com/en/rest/collaborators/collaborators?apiVersion=2026-03-10#check-if-a-user-is-a-repository-collaborator
+///
+/// ## Arguments
+/// * `client_id` - Selects which configured GitHub client to use (supports multiple clients).
+/// * `owner` - The account owner of the repository. The name is not case sensitive.
+/// * `repo` - The name of the repository without the .git extension. The name is not case sensitive.
+/// * `user` - The GitHub username to check.
+///
+/// ## Returns
+/// * `Ok(true)` if the user is a collaborator, `Ok(false)` if they are not, or
+/// * `Err(PlaidFunctionError)` if the request fails.
+pub fn check_repo_collaborator(
+    client_id: impl Display,
+    owner: impl Display,
+    repo: impl Display,
+    user: impl Display,
+) -> Result<bool, PlaidFunctionError> {
+    extern "C" {
+        new_host_function!(github, check_repo_collaborator);
+    }
+
+    let params = RepoCollaboratorParams {
+        owner: owner.to_string(),
+        repo: repo.to_string(),
+        user: user.to_string(),
+    };
+
+    let wrapper = GithubApiWrapper {
+        client_id: client_id.to_string(),
+        params,
+    };
+
+    let request = serde_json::to_string(&wrapper).unwrap(); // safe unwrap
+    let res = unsafe {
+        github_check_repo_collaborator(request.as_bytes().as_ptr(), request.as_bytes().len())
+    };
+
+    if res < 0 {
+        return Err(res.into());
+    }
+
+    Ok(res != 0)
+}
+
+/// Get a user's calculated permission and role on a repository.
+///
+/// Bot logins such as `dependabot[bot]` are not valid usernames here and return an error.
+///
+/// See https://docs.github.com/en/rest/collaborators/collaborators?apiVersion=2026-03-10#get-repository-permissions-for-a-user
+///
+/// ## Arguments
+/// * `client_id` - Selects which configured GitHub client to use (supports multiple clients).
+/// * `owner` - The account owner of the repository. The name is not case sensitive.
+/// * `repo` - The name of the repository without the .git extension. The name is not case sensitive.
+/// * `user` - The GitHub username whose permissions should be retrieved.
+///
+/// ## Returns
+/// * `Ok(RepositoryCollaboratorPermission)` with the user's permission and role, or
+/// * `Err(PlaidFunctionError)` if the request fails.
+pub fn get_repo_collaborator_permission(
+    client_id: impl Display,
+    owner: impl Display,
+    repo: impl Display,
+    user: impl Display,
+) -> Result<RepositoryCollaboratorPermission, PlaidFunctionError> {
+    extern "C" {
+        new_host_function_with_error_buffer!(github, get_repo_collaborator_permission);
+    }
+
+    let params = RepoCollaboratorParams {
+        owner: owner.to_string(),
+        repo: repo.to_string(),
+        user: user.to_string(),
+    };
+
+    let wrapper = GithubApiWrapper {
+        client_id: client_id.to_string(),
+        params,
+    };
+
+    let request = serde_json::to_string(&wrapper).unwrap(); // safe unwrap
+
+    // A collaborator permission response is small, so 64 KiB is sufficient.
+    const RETURN_BUFFER_SIZE: usize = 64 * 1024; // 64 KiB
+    let mut return_buffer = vec![0; RETURN_BUFFER_SIZE];
+
+    let res = unsafe {
+        github_get_repo_collaborator_permission(
+            request.as_bytes().as_ptr(),
+            request.as_bytes().len(),
+            return_buffer.as_mut_ptr(),
+            RETURN_BUFFER_SIZE,
+        )
+    };
+
+    if res < 0 {
+        return Err(res.into());
+    }
+
+    return_buffer.truncate(res as usize);
+    // This should be safe because unless the Plaid runtime is expressly trying
+    // to mess with us, this came from a String in the API module.
+    let response = String::from_utf8(return_buffer).unwrap();
+    serde_json::from_str::<RepositoryCollaboratorPermission>(&response)
+        .map_err(|_| PlaidFunctionError::InternalApiError)
+}
+
+/// Parameters sent to the runtime when listing a repository's pending invitations.
+#[derive(Deserialize, Serialize)]
+pub struct GetRepoInvitationsParams {
+    /// The account owner of the repository. The name is not case sensitive.
+    pub owner: String,
+    /// The name of the repository without the .git extension. The name is not case sensitive.
+    pub repo: String,
+    /// The number of results per page (default=30, max=100).
+    pub per_page: Option<u8>,
+    /// The page of results to return (default=1).
+    pub page: Option<u16>,
+}
+
+/// Get all pending invitations on a repository.
+///
+/// See https://docs.github.com/en/rest/collaborators/invitations?apiVersion=2026-03-10#list-repository-invitations
+///
+/// ## Arguments
+/// * `client_id` - Selects which configured GitHub client to use (supports multiple clients).
+/// * `owner` - The account owner of the repository. The name is not case sensitive.
+/// * `repo` - The name of the repository without the .git extension. The name is not case sensitive.
+///
+/// ## Returns
+/// * `Ok(Vec<RepositoryInvitation>)` with all pending invitations, or
+/// * `Err(PlaidFunctionError)` if the request fails.
+pub fn get_repo_invitations(
+    client_id: impl Display,
+    owner: impl Display,
+    repo: impl Display,
+) -> Result<Vec<RepositoryInvitation>, PlaidFunctionError> {
+    extern "C" {
+        new_host_function_with_error_buffer!(github, get_repo_invitations);
+    }
+
+    let mut invitations = Vec::<RepositoryInvitation>::new();
+    let mut page = 0;
+
+    const RETURN_BUFFER_SIZE: usize = 1024 * 1024; // 1 MiB
+
+    loop {
+        page += 1;
+
+        let params = GetRepoInvitationsParams {
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            per_page: None,
+            page: Some(page),
+        };
+
+        let wrapper = GithubApiWrapper {
+            client_id: client_id.to_string(),
+            params,
+        };
+
+        let request = serde_json::to_string(&wrapper).unwrap(); // safe unwrap
+
+        let mut return_buffer = vec![0; RETURN_BUFFER_SIZE];
+
+        let res = unsafe {
+            github_get_repo_invitations(
+                request.as_bytes().as_ptr(),
+                request.as_bytes().len(),
+                return_buffer.as_mut_ptr(),
+                RETURN_BUFFER_SIZE,
+            )
+        };
+
+        if res < 0 {
+            return Err(res.into());
+        }
+
+        return_buffer.truncate(res as usize);
+        // This should be safe because unless the Plaid runtime is expressly trying
+        // to mess with us, this came from a String in the API module.
+        let this_page = String::from_utf8(return_buffer).unwrap();
+        let page_invitations = serde_json::from_str::<Vec<RepositoryInvitation>>(&this_page)
+            .map_err(|_| PlaidFunctionError::InternalApiError)?;
+        if page_invitations.is_empty() {
+            break;
+        }
+        invitations.extend(page_invitations);
+    }
+
+    Ok(invitations)
+}
+
+/// Parameters sent to the runtime when updating a repository invitation.
+#[derive(Deserialize, Serialize)]
+pub struct UpdateRepoInvitationParams {
+    /// The account owner of the repository. The name is not case sensitive.
+    pub owner: String,
+    /// The name of the repository without the .git extension. The name is not case sensitive.
+    pub repo: String,
+    /// The unique identifier of the invitation to update.
+    pub invitation_id: u64,
+    /// The permissions to grant to the invitee.
+    pub permissions: RepositoryInvitationPermission,
+}
+
+/// Update the permissions of a pending repository invitation.
+///
+/// See https://docs.github.com/en/rest/collaborators/invitations?apiVersion=2026-03-10#update-a-repository-invitation
+///
+/// ## Arguments
+/// * `client_id` - Selects which configured GitHub client to use (supports multiple clients).
+/// * `owner` - The account owner of the repository. The name is not case sensitive.
+/// * `repo` - The name of the repository without the .git extension. The name is not case sensitive.
+/// * `invitation_id` - The unique identifier of the invitation to update.
+/// * `permissions` - The permissions to grant to the invitee.
+///
+/// ## Returns
+/// * `Ok(RepositoryInvitation)` with the updated invitation, or
+/// * `Err(PlaidFunctionError)` if the request fails.
+pub fn update_repo_invitation(
+    client_id: impl Display,
+    owner: impl Display,
+    repo: impl Display,
+    invitation_id: u64,
+    permissions: RepositoryInvitationPermission,
+) -> Result<RepositoryInvitation, PlaidFunctionError> {
+    extern "C" {
+        new_host_function_with_error_buffer!(github, update_repo_invitation);
+    }
+
+    let params = UpdateRepoInvitationParams {
+        owner: owner.to_string(),
+        repo: repo.to_string(),
+        invitation_id,
+        permissions,
+    };
+
+    let wrapper = GithubApiWrapper {
+        client_id: client_id.to_string(),
+        params,
+    };
+
+    let request = serde_json::to_string(&wrapper).unwrap(); // safe unwrap
+
+    // Invitation responses include repository metadata; match the listing API's buffer.
+    const RETURN_BUFFER_SIZE: usize = 1024 * 1024; // 1 MiB
+    let mut return_buffer = vec![0; RETURN_BUFFER_SIZE];
+
+    let res = unsafe {
+        github_update_repo_invitation(
+            request.as_bytes().as_ptr(),
+            request.as_bytes().len(),
+            return_buffer.as_mut_ptr(),
+            RETURN_BUFFER_SIZE,
+        )
+    };
+
+    if res < 0 {
+        return Err(res.into());
+    }
+
+    return_buffer.truncate(res as usize);
+    // This should be safe because unless the Plaid runtime is expressly trying
+    // to mess with us, this came from a String in the API module.
+    let response = String::from_utf8(return_buffer).unwrap();
+    serde_json::from_str::<RepositoryInvitation>(&response)
+        .map_err(|_| PlaidFunctionError::InternalApiError)
+}
+
+/// Parameters sent to the runtime when deleting a repository invitation.
+#[derive(Deserialize, Serialize)]
+pub struct DeleteRepoInvitationParams {
+    /// The account owner of the repository. The name is not case sensitive.
+    pub owner: String,
+    /// The name of the repository without the .git extension. The name is not case sensitive.
+    pub repo: String,
+    /// The unique identifier of the invitation to delete.
+    pub invitation_id: u64,
+}
+
+/// Delete a pending repository invitation.
+///
+/// A `false` result means GitHub did not find the invitation: it may already have been
+/// accepted, declined or deleted, or the repository may not be visible to the configured
+/// GitHub client. In the latter case the invitation can still be pending.
+///
+/// See https://docs.github.com/en/rest/collaborators/invitations?apiVersion=2026-03-10#delete-a-repository-invitation
+///
+/// ## Arguments
+/// * `client_id` - Selects which configured GitHub client to use (supports multiple clients).
+/// * `owner` - The account owner of the repository. The name is not case sensitive.
+/// * `repo` - The name of the repository without the .git extension. The name is not case sensitive.
+/// * `invitation_id` - The unique identifier of the invitation to delete.
+///
+/// ## Returns
+/// * `Ok(true)` if the invitation was deleted, `Ok(false)` if it was not found, or
+/// * `Err(PlaidFunctionError)` if the request fails.
+pub fn delete_repo_invitation(
+    client_id: impl Display,
+    owner: impl Display,
+    repo: impl Display,
+    invitation_id: u64,
+) -> Result<bool, PlaidFunctionError> {
+    extern "C" {
+        new_host_function!(github, delete_repo_invitation);
+    }
+
+    let params = DeleteRepoInvitationParams {
+        owner: owner.to_string(),
+        repo: repo.to_string(),
+        invitation_id,
+    };
+
+    let wrapper = GithubApiWrapper {
+        client_id: client_id.to_string(),
+        params,
+    };
+
+    let request = serde_json::to_string(&wrapper).unwrap(); // safe unwrap
+    let res = unsafe {
+        github_delete_repo_invitation(request.as_bytes().as_ptr(), request.as_bytes().len())
+    };
+
+    if res < 0 {
+        return Err(res.into());
+    }
+
+    Ok(res != 0)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -813,4 +1169,113 @@ pub fn get_repo_name_from_repo_id(
     // This should be safe because unless the Plaid runtime is expressly trying
     // to mess with us, this came from a String in the API module.
     Ok(String::from_utf8(return_buffer).unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A trimmed-down but structurally faithful repository invitation, as returned by
+    /// GET /repos/{owner}/{repo}/invitations
+    const REPOSITORY_INVITATION: &str = r#"{
+        "id": 1,
+        "node_id": "MDEwOlJlcG9zaXRvcnkxMjk2MjY5",
+        "repository": { "id": 1296269, "name": "Hello-World", "full_name": "octocat/Hello-World" },
+        "invitee": { "login": "octocat", "id": 1, "type": "User", "site_admin": false },
+        "inviter": { "login": "octocat", "id": 1, "type": "User", "site_admin": false },
+        "permissions": "write",
+        "created_at": "2016-06-13T14:52:50-05:00",
+        "expired": false,
+        "url": "https://api.github.com/user/repository_invitations/1296269",
+        "html_url": "https://github.com/octocat/Hello-World/invitations"
+    }"#;
+
+    /// A trimmed-down but structurally faithful collaborator permission, as returned by
+    /// GET /repos/{owner}/{repo}/collaborators/{username}/permission
+    const COLLABORATOR_PERMISSION: &str = r#"{
+        "permission": "admin",
+        "role_name": "admin",
+        "user": {
+            "login": "octocat",
+            "id": 1,
+            "type": "User",
+            "site_admin": false,
+            "permissions": { "pull": true, "push": true, "admin": true },
+            "role_name": "admin"
+        }
+    }"#;
+
+    #[test]
+    fn deserializes_repository_invitation() {
+        let invitation: RepositoryInvitation = serde_json::from_str(REPOSITORY_INVITATION).unwrap();
+        assert_eq!(invitation.id, 1);
+        let invitee = invitation.invitee.as_ref().unwrap();
+        assert_eq!(invitee.login, "octocat");
+        assert_eq!(invitee.id, 1);
+        assert_eq!(invitation.permissions, "write");
+        assert_eq!(invitation.expired, Some(false));
+        assert_eq!(invitation.created_at, "2016-06-13T14:52:50-05:00");
+    }
+
+    #[test]
+    fn deserializes_repository_invitation_without_invitee() {
+        // Invitations sent to an email address with no GitHub account have a null invitee.
+        let json = REPOSITORY_INVITATION.replace(
+            r#""invitee": { "login": "octocat", "id": 1, "type": "User", "site_admin": false },"#,
+            r#""invitee": null,"#,
+        );
+        let invitation: RepositoryInvitation = serde_json::from_str(&json).unwrap();
+        assert!(invitation.invitee.is_none());
+    }
+
+    #[test]
+    fn deserializes_repository_invitation_without_expired() {
+        // GitHub does not mark `expired` as required, so it may be omitted.
+        let json = REPOSITORY_INVITATION.replace(r#""expired": false,"#, "");
+        let invitation: RepositoryInvitation = serde_json::from_str(&json).unwrap();
+        assert!(invitation.expired.is_none());
+    }
+
+    #[test]
+    fn deserializes_repository_invitation_list() {
+        // The runtime returns a bare JSON array of invitations.
+        let json = format!(r#"[{REPOSITORY_INVITATION}]"#);
+        let invitations: Vec<RepositoryInvitation> = serde_json::from_str(&json).unwrap();
+        assert_eq!(invitations.len(), 1);
+        assert_eq!(invitations[0].id, 1);
+    }
+
+    #[test]
+    fn invitation_permission_uses_github_wire_values() {
+        let params = UpdateRepoInvitationParams {
+            owner: "octocat".to_string(),
+            repo: "Hello-World".to_string(),
+            invitation_id: 1,
+            permissions: RepositoryInvitationPermission::Maintain,
+        };
+        let json = serde_json::to_string(&params).unwrap();
+        assert!(json.contains(r#""permissions":"maintain""#));
+
+        // Anything GitHub does not accept is rejected when the runtime parses the params.
+        let invalid = json.replace("maintain", "owner");
+        assert!(serde_json::from_str::<UpdateRepoInvitationParams>(&invalid).is_err());
+    }
+
+    #[test]
+    fn deserializes_collaborator_permission() {
+        let permission: RepositoryCollaboratorPermission =
+            serde_json::from_str(COLLABORATOR_PERMISSION).unwrap();
+        assert_eq!(permission.permission, "admin");
+        assert_eq!(permission.role_name, "admin");
+        assert_eq!(permission.user.as_ref().unwrap().login, "octocat");
+    }
+
+    #[test]
+    fn deserializes_collaborator_permission_without_user() {
+        // GitHub marks `user` as nullable.
+        let json = r#"{ "permission": "none", "role_name": "none", "user": null }"#;
+        let permission: RepositoryCollaboratorPermission = serde_json::from_str(json).unwrap();
+        assert_eq!(permission.permission, "none");
+        assert!(permission.user.is_none());
+    }
 }
