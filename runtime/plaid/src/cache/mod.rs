@@ -90,6 +90,16 @@ pub trait CacheProvider {
     async fn ensure_module(&self, _namespace: &str, _log_type: &str) -> Result<(), CacheError> {
         Ok(())
     }
+
+    /// Retire the namespace of a module that a hot reload removed.
+    ///
+    /// Implementations must tolerate in-flight work: a handle already obtained
+    /// for the namespace stays valid for the rest of the invocation, while later
+    /// accesses start from an empty namespace. Backends that do not need
+    /// lifecycle management can keep the default no-op implementation.
+    async fn retire_module(&self, _namespace: &str) -> Result<(), CacheError> {
+        Ok(())
+    }
 }
 
 impl Cache {
@@ -149,5 +159,10 @@ impl Cache {
         self.cache
             .ensure_module(&namespace.to_string(), &log_type.to_string())
             .await
+    }
+
+    /// Retire the cache namespace of a rule that a hot reload removed.
+    pub async fn retire_module(&self, namespace: impl Display) -> Result<(), CacheError> {
+        self.cache.retire_module(&namespace.to_string()).await
     }
 }

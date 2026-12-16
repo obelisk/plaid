@@ -14,9 +14,10 @@ Hot reload replaces compiled `.wasm` rules while Plaid is running. It is disable
 - A complete replacement `PlaidModules` snapshot is built and atomically swapped into the registry.
 - Executor threads take one registry snapshot per message, so a message's fan-out uses one rule generation.
 - In-flight executions keep their old module `Arc` alive.
-- Rules absent from a validated manifest are removed.
+- A replacement keeps using the storage counter of the generation it replaces, so in-flight invocations and the new generation share one view of namespace usage.
+- Rules absent from a validated manifest are removed, and their cache namespace is retired.
 - If a module fails to download, verify, or compile, its previous version remains active.
-- A reload with failures is retried on the next poll; its manifest digest is not recorded as successfully applied.
+- A reload with failures is retried on the next poll. The cached manifest digest is cleared on a partial install, so republishing a previously applied manifest is re-applied instead of being skipped.
 - If a manifest would remove all rules, a warning is logged before the empty snapshot is applied.
 
 Configuration, secrets, limits, log-type overrides, persistent-response sizes, webhooks, and thread pools are not hot-reloaded.
@@ -55,7 +56,7 @@ key_id = "<kms-key-id>"
 Fields:
 
 - `interval_seconds`: poll interval. Defaults to `300`.
-- `startup_jitter_seconds`: delay before the first poll. Defaults to `30`.
+- `startup_jitter_seconds`: upper bound of a random delay before the first poll, so replicas started together do not poll together. Defaults to `30`.
 - `max_manifest_bytes`: defaults to `2 MiB`.
 - `max_module_bytes`: defaults to `64 MiB`.
 - `max_modules`: defaults to `2048`.
@@ -113,6 +114,8 @@ type = "none"
 ```
 
 Local blob paths are resolved relative to the manifest directory. S3 blob values are object keys, optionally prefixed with `blob_prefix`.
+
+For a local source, keep the manifest, the blobs, and the detached signature outside `module_dir`. Plaid loads every file in `module_dir` at boot and expects `.wasm`, so a `manifest.json` or `manifest.json.sig` staged there fails the boot load (and panics when `panic_on_module_load_failure` is set).
 
 ### Signature verification modes
 

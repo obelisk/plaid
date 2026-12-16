@@ -112,4 +112,17 @@ impl super::CacheProvider for InMemoryCache {
         self.get_or_create_cache(namespace, log_type);
         Ok(())
     }
+
+    async fn retire_module(&self, namespace: &str) -> Result<(), CacheError> {
+        // Dropping the map entry is enough. An invocation that already looked the
+        // namespace up holds its own `Arc`, so it keeps the same LRU for the rest
+        // of its execution, while anything starting after this point gets a fresh,
+        // empty namespace instead of data written by the removed rule.
+        let mut caches = self
+            .caches
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        caches.remove(namespace);
+        Ok(())
+    }
 }

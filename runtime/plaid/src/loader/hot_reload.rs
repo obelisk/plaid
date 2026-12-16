@@ -35,8 +35,10 @@ use super::{
 use crate::cache::Cache;
 use crate::storage::Storage;
 
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -644,23 +646,25 @@ fn resolve_local_path(base: &Path, value: impl AsRef<Path>) -> PathBuf {
 
 /// Read a file, refusing to allocate beyond `max_bytes`.
 fn read_limited_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, HotReloadError> {
-    let metadata = std::fs::metadata(path)?;
-    if metadata.len() as usize > max_bytes {
-        return Err(HotReloadError::Download(format!(
-            "object [{}] is {} bytes, exceeding limit {}",
-            path.display(),
-            metadata.len(),
-            max_bytes
-        )));
-    }
+    let file = std::fs::File::open(path).map_err(|e| {
+        HotReloadError::Download(format!("could not open [{}]: {e}", path.display()))
+    })?;
 
-    let bytes = std::fs::read(path)?;
+    // Bound the read itself instead of pre-checking `metadata()`: a writer can
+    // grow or replace the file between the stat and the read, and `fs::read`
+    // would allocate the whole oversized object before any later check could
+    // reject it.
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            HotReloadError::Download(format!("could not read [{}]: {e}", path.display()))
+        })?;
+
     if bytes.len() > max_bytes {
         return Err(HotReloadError::Download(format!(
-            "object [{}] is {} bytes, exceeding limit {}",
-            path.display(),
-            bytes.len(),
-            max_bytes
+            "object [{}] exceeds the limit of {max_bytes} bytes",
+            path.display()
         )));
     }
     Ok(bytes)
@@ -689,21 +693,26 @@ async fn fetch_s3_object(
         }
     }
 
-    let bytes = response
-        .body
-        .collect()
+    // Stream the body with a running budget rather than `collect()`ing it.
+    // `Content-Length` is only advisory, so `collect()` would allocate the
+    // entire object before any post-hoc size check could reject it. This also
+    // avoids the extra full copy that `collect()` followed by `to_vec()` costs.
+    let mut body = response.body;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = body
+        .try_next()
         .await
         .map_err(|e| HotReloadError::Download(format!("s3://{bucket}/{key}: {e}")))?
-        .into_bytes();
-
-    if bytes.len() > max_bytes {
-        return Err(HotReloadError::Download(format!(
-            "s3://{bucket}/{key} is {} bytes, exceeding limit {max_bytes}",
-            bytes.len()
-        )));
+    {
+        if bytes.len() + chunk.len() > max_bytes {
+            return Err(HotReloadError::Download(format!(
+                "s3://{bucket}/{key} exceeds the limit of {max_bytes} bytes"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
     }
 
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
 /// The long-lived reload worker.
@@ -750,7 +759,13 @@ impl Reloader {
 
     async fn run(self, cancellation_token: CancellationToken) {
         if self.config.startup_jitter_seconds > 0 {
-            let jitter = Duration::from_secs(self.config.startup_jitter_seconds);
+            // Sample a delay in `0..=startup_jitter_seconds` instead of sleeping
+            // for the whole window. Replicas started by the same deployment would
+            // otherwise sleep in lockstep and still hit S3 and the compiler at
+            // the same instant, which is exactly what the jitter is meant to
+            // avoid.
+            let max_jitter = self.config.startup_jitter_seconds;
+            let jitter = Duration::from_secs(rand::rng().random_range(0..=max_jitter));
             info!(
                 "Hot reload task sleeping for {} seconds before its first poll",
                 jitter.as_secs()
@@ -769,10 +784,22 @@ impl Reloader {
                 return;
             }
 
-            match self.tick(&mut last_manifest_digest).await {
-                Ok(true) => {}
-                Ok(false) => debug!("Hot reload poll completed with no new generation"),
-                Err(e) => error!("Hot reload poll failed: {e}"),
+            // Race the poll against cancellation so SIGTERM does not have to wait
+            // for every remaining download, storage lookup, and compilation in
+            // this generation. `apply_manifest` installs a generation with one
+            // synchronous swap at the end, so abandoning a poll part-way leaves
+            // the previous snapshot intact.
+            let poll = self.tick(&mut last_manifest_digest);
+            tokio::select! {
+                _ = cancellation_token.cancelled() => {
+                    info!("Hot reload task cancelled during a poll; abandoning it");
+                    return;
+                }
+                result = poll => match result {
+                    Ok(true) => {}
+                    Ok(false) => debug!("Hot reload poll completed with no new generation"),
+                    Err(e) => error!("Hot reload poll failed: {e}"),
+                },
             }
 
             tokio::select! {
@@ -816,7 +843,11 @@ impl Reloader {
             );
             Ok(true)
         } else {
-            // Do not record the digest: the next poll should retry failed rules.
+            // A partial install still replaced the live snapshot, so the running
+            // rule set no longer corresponds to `last_manifest_digest`. Clear it:
+            // otherwise republishing the previously applied manifest would be
+            // skipped as "unchanged" and that rollback would never be applied.
+            *last_manifest_digest = None;
             warn!(
                 "Hot reload generation [{}] was only partially applied: {} compiled, {} reused, {} removed, {} failed. Keeping last-known-good rules for failures",
                 manifest.generation,
@@ -997,16 +1028,13 @@ impl Reloader {
         }
 
         let current_modules = current.get_modules();
-        let removed = current_modules
+        let removed_names = current_modules
             .keys()
             .filter(|name| !desired.contains(*name))
-            .count();
+            .cloned()
+            .collect::<Vec<_>>();
+        let removed = removed_names.len();
         if removed > 0 {
-            let removed_names = current_modules
-                .keys()
-                .filter(|name| !desired.contains(*name))
-                .cloned()
-                .collect::<Vec<_>>();
             info!("Hot reload removed rules: {removed_names:?}");
         }
 
@@ -1028,6 +1056,19 @@ impl Reloader {
 
         let module_count = snapshot.get_modules().len();
         self.registry.replace(snapshot);
+
+        // Retire cache namespaces for removed rules. Without this the namespace
+        // map grows for the lifetime of the process, and a rule that is removed
+        // and later re-added would inherit the cached values of the generation
+        // that was removed. In-flight invocations keep their own handle, so they
+        // finish against the cache they started with.
+        if let Some(cache) = &self.cache {
+            for name in &removed_names {
+                if let Err(e) = cache.retire_module(name).await {
+                    warn!("Could not retire cache namespace for rule [{name}]: {e}");
+                }
+            }
+        }
 
         info!(
             "Hot reload generation [{}] installed with {} rules",
@@ -1125,9 +1166,23 @@ impl Reloader {
             new_pr.data = old_pr.data.clone();
         }
 
-        // Repopulate the storage counter from the backing store. The namespace
-        // is keyed by rule filename, so a replaced rule must observe the bytes
-        // it has already written rather than starting at zero.
+        // A replacement rule must keep accounting into the same counter as the
+        // generation it replaces. In-flight invocations still hold the old module
+        // and keep updating its counter, so a fresh counter would let the two
+        // generations spend the limit twice, and a delete on the replacement
+        // could subtract bytes it never counted (underflowing the counter).
+        //
+        // Sharing is enough: the counter already tracks every write to the
+        // namespace, and re-reading the namespace size here would race with
+        // in-flight writes and could lose their increments. Only genuinely new
+        // rules need the backing-store lookup that initialises a counter.
+        if module.storage_current.is_some() {
+            if let Some(counter) = old.and_then(|old| old.storage_current.clone()) {
+                module.storage_current = Some(counter);
+                return Ok(module);
+            }
+        }
+
         let mut modules = populate_storage_sizes(vec![module], self.storage.clone(), false).await;
         modules.pop().ok_or_else(|| {
             HotReloadError::Storage(format!(
@@ -1466,6 +1521,27 @@ mod tests {
     #[test]
     fn manifest_requires_wasm_extension() {
         assert!(validate_module_name("test_rule").is_err());
+    }
+
+    #[test]
+    fn limited_file_read_enforces_the_size_limit() {
+        use std::io::Write;
+
+        let path = std::env::temp_dir().join(format!(
+            "plaid-hot-reload-limited-{}.bin",
+            std::process::id()
+        ));
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(&[0u8; 32]).unwrap();
+        drop(file);
+
+        // The read itself is bounded, so an oversized file is rejected rather
+        // than allocated in full first.
+        assert!(read_limited_file(&path, 16).is_err());
+        assert_eq!(read_limited_file(&path, 32).unwrap().len(), 32);
+        assert_eq!(read_limited_file(&path, 64).unwrap().len(), 32);
+
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
