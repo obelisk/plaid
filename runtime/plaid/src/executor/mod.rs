@@ -3,11 +3,11 @@ pub mod thread_pools;
 
 use crate::apis::Api;
 
-use crate::cache::Cache;
+use crate::cache::{Cache, CacheHandle};
 use crate::functions::{
     create_bindgen_externref_xform, create_bindgen_placeholder, link_functions_to_module, LinkError,
 };
-use crate::loader::PlaidModule;
+use crate::loader::{ModuleRegistry, PlaidModule};
 use crate::logging::{Logger, LoggingError, Severity};
 use crate::performance::ModulePerformanceMetadata;
 use crate::storage::Storage;
@@ -199,6 +199,10 @@ pub struct Env {
     pub storage: Arc<Storage>,
     // A handle to the cache system if one is configured
     pub cache: Option<Arc<Cache>>,
+    // A pinned handle to this rule's cache namespace, taken once when the
+    // invocation starts. Retiring or replacing the rule meanwhile cannot pull
+    // the namespace out from under a running invocation.
+    pub cache_handle: Option<CacheHandle>,
     // A sender to the external logging system
     pub external_logging_system: Logger,
     /// Memory for host-guest communication
@@ -350,12 +354,19 @@ fn prepare_for_execution(
     // for this message only.
     let mut store = Store::new(plaid_module.engine.clone());
 
+    // Pin the cache namespace this invocation will use. The module carries the
+    // namespace of its generation, so a message dispatched from an older
+    // snapshot keeps the cache it started with even if the rule was retired in
+    // the meantime.
+    let cache_handle = plaid_module.cache.get().cloned();
+
     let env = Env {
         module: plaid_module.clone(),
         message: message.create_duplicate(),
         api: api.clone(),
         storage,
         cache: cache.clone(),
+        cache_handle,
         external_logging_system: els.clone(),
         memory: None,
         response,
@@ -641,7 +652,7 @@ fn process_message_with_module(
 
 fn execution_loop(
     receiver: Receiver<Message>,
-    modules: HashMap<String, Vec<Arc<PlaidModule>>>,
+    modules: Arc<ModuleRegistry>,
     api: Arc<Api>,
     storage: Arc<Storage>,
     cache: Option<Arc<Cache>>,
@@ -663,8 +674,13 @@ fn execution_loop(
             immediate_sender.upgrade().map(|sender| (*sender).clone())
         };
 
+        // Take one snapshot per message. This pins the rule generation for the
+        // whole fan-out, so a hot reload cannot cause one message to be handled
+        // by a mix of old and new versions of different rules.
+        let snapshot = modules.snapshot();
+
         // Check that we know what modules to send this new log to
-        match (&message.module, modules.get(&message.type_)) {
+        match (&message.module, snapshot.get_channel(&message.type_)) {
             // If this message has a response sender, we only
             // want to run it on that rule, not any defined logging
             // channel.
@@ -736,7 +752,7 @@ fn determine_error(
 impl Executor {
     pub fn new(
         thread_pools: ExecutionThreadPools,
-        modules: HashMap<String, Vec<Arc<PlaidModule>>>,
+        modules: Arc<ModuleRegistry>,
         api: Arc<Api>,
         storage: Arc<Storage>,
         cache: Option<Arc<Cache>>,

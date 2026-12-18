@@ -1,4 +1,5 @@
 mod errors;
+mod hot_reload;
 mod limits;
 mod signing;
 mod utils;
@@ -13,10 +14,16 @@ use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::fs::{self};
 use std::net::SocketAddr;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use futures_util::stream::{self, StreamExt};
 
+#[cfg(feature = "aws")]
+pub use hot_reload::S3SourceConfiguration;
+pub use hot_reload::{
+    start_hot_reload, HotReloadConfiguration, HotReloadError, LocalSourceConfiguration,
+    ManifestSignatureConfiguration, PublicKeyAlgorithm, ReloadSourceConfiguration,
+};
 pub use utils::cost_function;
 use utils::{
     get_module_computation_limit, get_module_page_count, get_module_persistent_storage_limit,
@@ -32,9 +39,10 @@ use wasmer::sys::LLVM;
 #[cfg(feature = "cranelift")]
 use wasmer::sys::Cranelift;
 
-use wasmer::{sys::BaseTunables, Engine, Module, Pages};
+use wasmer::{sys::BaseTunables, Engine, ExternType, Module, Pages, Type};
 use wasmer_middlewares::Metering;
 
+use crate::cache::{Cache, CacheHandle};
 use crate::functions::is_known_api_function;
 use crate::storage::Storage;
 
@@ -85,7 +93,7 @@ impl Display for LimitValue {
 }
 
 /// Limit imposed on some resource which also supports Unlimited
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct LimitableAmount {
     /// The limit's default value
     default: LimitValue,
@@ -98,7 +106,7 @@ pub struct LimitableAmount {
 }
 
 /// The compiler backend to use for the modules
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CompilerBackend {
     /// Use the Cranelift compiler backend
@@ -110,7 +118,7 @@ pub enum CompilerBackend {
 }
 
 /// Configuration for loading Plaid modules
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Configuration {
     /// Where to load modules from
     pub module_dir: String,
@@ -173,6 +181,13 @@ pub struct Configuration {
     /// Defaults to `true` if not provided.
     #[serde(default = "default_panic_on_load_failure")]
     pub panic_on_module_load_failure: bool,
+    /// Optional hot-reload configuration. When omitted, Plaid only loads the
+    /// modules present in `module_dir` at boot and never replaces them.
+    ///
+    /// This is intentionally optional so existing deployments keep their
+    /// current behaviour without any configuration changes.
+    #[serde(default)]
+    pub hot_reload: Option<HotReloadConfiguration>,
 }
 
 fn default_panic_on_load_failure() -> bool {
@@ -209,7 +224,7 @@ where
 }
 
 /// This structure defines the parameters required to validate signatures for modules.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct ModuleSigningConfiguration {
     /// A list of authorized signer key fingerprints.
     ///
@@ -312,6 +327,11 @@ pub struct PlaidModule {
     pub name: String,
     /// The logtype the module operates on
     pub logtype: String,
+    /// SHA-256 digest of the module bytes, as lowercase hexadecimal.
+    ///
+    /// This is the content identity of the module and is used to decide
+    /// whether a hot-reload candidate actually differs from the loaded one.
+    pub digest: String,
     /// The compiled WASM module
     pub module: Module,
     /// The WASM engine used to run the module
@@ -321,9 +341,16 @@ pub struct PlaidModule {
     /// The maximum number of memory pages allowed to be mapped for the module
     pub page_limit: u32,
     /// The number of bytes the module is currently saving in persistent storage
-    /// 
-    /// `None` when the module is not using any storage APIs 
+    ///
+    /// `None` when the module is not using any storage APIs
     pub storage_current: Option<Arc<RwLock<u64>>>,
+    /// The cache namespace of this compiled generation of the rule.
+    ///
+    /// Pinned once when the module is loaded and inherited by every invocation of
+    /// this generation, so retiring or replacing the rule cannot swap the
+    /// namespace under a message that took an older snapshot. Empty when the
+    /// configured cache backend cannot pin namespaces.
+    pub cache: Arc<OnceLock<CacheHandle>>,
     /// The maximum number of bytes the module can save in persistent storage
     pub storage_limit: LimitValue,
     /// Any additional data the module is given at loading time
@@ -360,7 +387,7 @@ impl PlaidModule {
     ///
     /// Storage byte counts are initialized to zero; call [`Self::log_load_info`] after applying
     /// storage size from the backing store.
-    fn compile(
+    pub(crate) fn compile(
         filename: &str,
         computation_amount: &LimitedAmount,
         memory_page_count: &LimitedAmount,
@@ -370,6 +397,14 @@ impl PlaidModule {
         test_mode: bool,
         compiler_backend: &CompilerBackend,
     ) -> Result<Self, Errors> {
+        // Compute the content identity before the bytes are consumed by Wasmer.
+        // Keeping this on the module lets the hot-reload path cheaply detect
+        // unchanged rules without recomputing hashes on every poll.
+        let digest = hex::encode(ring::digest::digest(
+            &ring::digest::SHA256,
+            module_bytes.as_slice(),
+        ));
+
         // Get the computation limit for the module
         let computation_limit =
             get_module_computation_limit(computation_amount, &filename, log_type);
@@ -409,6 +444,33 @@ impl PlaidModule {
         let mut module = Module::new(&engine, module_bytes).map_err(Errors::CompileError)?;
         module.set_name(&filename);
 
+        // The executor requires a `memory` export and an `entrypoint: () -> i32`
+        // function before it can run a module. A module that compiles but does
+        // not export them would load and then fail every single invocation, so
+        // both the boot loader and hot reload reject it here. For hot reload
+        // this is what keeps a broken replacement from discarding the working
+        // rule: the candidate fails to compile, so the last known good version
+        // stays live and the reload is retried on the next poll.
+        let mut has_memory = false;
+        let mut has_entrypoint = false;
+        for export in module.exports() {
+            match (export.name(), export.ty()) {
+                ("memory", ExternType::Memory(_)) => has_memory = true,
+                ("entrypoint", ExternType::Function(function_type)) => {
+                    has_entrypoint = function_type.params().is_empty()
+                        && function_type.results().len() == 1
+                        && function_type.results()[0] == Type::I32;
+                }
+                _ => {}
+            }
+        }
+        if !has_memory {
+            return Err(Errors::MissingMemoryExport);
+        }
+        if !has_entrypoint {
+            return Err(Errors::MissingEntrypointExport);
+        }
+
         // Check if the module uses storage and validate that every import the module requires
         // can be satisfied
         let mut uses_storage = false;
@@ -443,10 +505,12 @@ impl PlaidModule {
         Ok(Self {
             name: filename.to_string(),
             logtype: log_type.to_string(),
+            digest,
             module,
             engine,
             computation_limit,
             storage_current,
+            cache: Default::default(),
             storage_limit,
             page_limit,
             accessory_data: None,
@@ -456,7 +520,7 @@ impl PlaidModule {
         })
     }
 
-    fn log_load_info(&self) {
+    pub(crate) fn log_load_info(&self) {
         let storage_info = match self.storage_limit {
             LimitValue::Unlimited => "Unlimited".to_string(),
             LimitValue::Limited(limit) => {
@@ -492,11 +556,47 @@ pub struct PlaidModules {
 }
 
 impl PlaidModules {
+    /// Build an immutable module snapshot from already-compiled modules.
+    ///
+    /// Both boot loading and hot reload use this constructor so the two paths
+    /// produce exactly the same channel/module indexing. Constructing a new
+    /// snapshot and swapping it into a [`ModuleRegistry`] is what makes reloads
+    /// atomic from the executor's point of view.
+    pub fn from_arcs(modules: Vec<Arc<PlaidModule>>) -> Self {
+        let mut snapshot = Self::default();
+
+        for module in modules {
+            let logtype = module.logtype.clone();
+            let name = module.name.clone();
+
+            snapshot
+                .channels
+                .entry(logtype)
+                .or_default()
+                .push(module.clone());
+            snapshot.modules.insert(name, module);
+        }
+
+        snapshot
+    }
+
+    /// Build an immutable module snapshot from owned modules.
+    pub fn from_modules(modules: Vec<PlaidModule>) -> Self {
+        Self::from_arcs(modules.into_iter().map(Arc::new).collect())
+    }
+
     /// All of the modules are `Arc`s so this should be relatively inexpensive. Generally
     /// this is used for the executor to handle logs coming in and processing them through
     /// the correct channel of modules.
     pub fn get_channels(&self) -> HashMap<String, Vec<Arc<PlaidModule>>> {
         self.channels.clone()
+    }
+
+    /// Return the modules registered for a log type, or `None` if no rule
+    /// handles that log type. This borrows from the snapshot, avoiding a clone
+    /// on the hot path.
+    pub fn get_channel(&self, log_type: &str) -> Option<&[Arc<PlaidModule>]> {
+        self.channels.get(log_type).map(Vec::as_slice)
     }
 
     /// All of the modules are `Arc`s so this should be relatively inexpensive. Generally this
@@ -519,30 +619,128 @@ impl PlaidModules {
             .map(|(name, module)| (name.to_string(), module.logtype.clone()))
             .collect()
     }
+
+    /// Pin a cache namespace to every module that does not have one yet.
+    ///
+    /// Pinning happens once, when the rule generation is loaded, so an
+    /// invocation keeps using the namespace that belongs to its generation even
+    /// if the rule is retired or replaced before the invocation starts.
+    pub fn pin_cache_handles(&self, cache: &Cache) {
+        for module in self.modules.values() {
+            pin_cache_handle(module, cache);
+        }
+    }
+}
+
+/// Pin a module's cache namespace, if the backend can supply one.
+///
+/// `OnceLock` makes this idempotent: a module keeps the namespace it was first
+/// given, which is what lets a replacement deliberately share the namespace of
+/// the generation it replaces.
+fn pin_cache_handle(module: &PlaidModule, cache: &Cache) {
+    if module.cache.get().is_some() {
+        return;
+    }
+
+    if let Some(handle) = cache.namespace(&module.name, &module.logtype) {
+        let _ = module.cache.set(handle);
+    }
+}
+
+/// Live, swappable handle to the currently loaded rules.
+///
+/// Execution threads and webhook handlers hold an `Arc<ModuleRegistry>` for
+/// their entire lifetime. Each message takes a cheap snapshot of the current
+/// [`PlaidModules`] and then uses that snapshot consistently. A hot reload
+/// builds a complete replacement snapshot and swaps it in with a short write
+/// lock; in-flight messages keep the old snapshot alive until they finish.
+pub struct ModuleRegistry {
+    current: RwLock<Arc<PlaidModules>>,
+}
+
+impl ModuleRegistry {
+    /// Create a registry from the modules loaded at boot.
+    pub fn new(modules: PlaidModules) -> Self {
+        Self {
+            current: RwLock::new(Arc::new(modules)),
+        }
+    }
+
+    /// Get the current immutable snapshot.
+    ///
+    /// The returned `Arc` pins this generation for as long as the caller holds
+    /// it. This is intentional: an in-flight invocation must keep using the
+    /// modules it started with even if a reload happens concurrently.
+    pub fn snapshot(&self) -> Arc<PlaidModules> {
+        self.current
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Replace the current snapshot atomically.
+    pub fn replace(&self, modules: PlaidModules) {
+        let mut current = self
+            .current
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *current = Arc::new(modules);
+    }
+
+    /// Look up a single module by filename in the current snapshot.
+    pub fn get_module(&self, name: &str) -> Option<Arc<PlaidModule>> {
+        self.snapshot().get_module(name)
+    }
+
+    /// Get the module name to log type mapping from the current snapshot.
+    pub fn get_module_logtypes(&self) -> HashMap<String, String> {
+        self.snapshot().get_module_logtypes()
+    }
+
+    /// Pin a cache namespace to every module in the current snapshot.
+    pub fn pin_cache_handles(&self, cache: &Cache) {
+        self.snapshot().pin_cache_handles(cache);
+    }
 }
 
 /// Maximum number of concurrent storage namespace byte-size lookups during module load.
 const MAX_STORAGE_LOOKUP_CONCURRENCY: usize = 10;
 
-/// Concurrently populate each module's current storage byte usage from the backing store.
+/// Concurrently bind modules to their namespace's storage counter and, when no
+/// other version of the rule is live, initialise that counter from the backing store.
 ///
-/// Lookups run with bounded concurrency to avoid overwhelming the storage backend. Each byte count
-/// is written straight into its own module. Modules with unlimited storage are skipped since they
-/// never consult their byte count. Modules whose lookup fails are dropped (or the whole
-/// load panics) according to `config.panic_on_module_load_failure`.
-async fn populate_storage_sizes(
+/// Lookups run with bounded concurrency to avoid overwhelming the storage backend. The
+/// counter belongs to the storage namespace, so every live version of a rule shares one
+/// counter: a module that is replaced, or removed and re-added, while an older version is
+/// still running cannot end up with a second counter for the same bytes. The backing-store
+/// lookup only runs when the module is the only live holder of the counter, because a
+/// recount would otherwise race with in-flight writes. Modules with unlimited storage skip
+/// the lookup since they never consult their byte count. Modules whose lookup fails are
+/// dropped, or cause a panic when `panic_on_failure` is true. Hot reload always passes
+/// `false` so a storage hiccup keeps the previous rule version alive instead of terminating
+/// the runtime.
+pub(crate) async fn populate_storage_sizes(
     modules: Vec<PlaidModule>,
     storage: Arc<Storage>,
-    config: &Configuration,
+    panic_on_failure: bool,
 ) -> Vec<PlaidModule> {
-    stream::iter(modules.into_iter().map(|module| {
+    stream::iter(modules.into_iter().map(|mut module| {
         let storage = storage.clone();
         async move {
-            let Some(counter) = &module.storage_current else {
+            if module.storage_current.is_none() {
                 return Some(module)
-            };
+            }
 
-            if module.storage_limit == LimitValue::Unlimited {
+            // Bind the module to the counter owned by its namespace, so every
+            // live version of the rule reports against the same accounting.
+            let (counter, fresh) = storage.storage_counter(&module.name);
+            module.storage_current = Some(counter.clone());
+
+            // Counting the bytes already in storage is only meaningful when no
+            // other version of the rule is running: otherwise the recount races
+            // with in-flight writes and can lose their increments. A shared
+            // counter already tracks those writes.
+            if !fresh || module.storage_limit == LimitValue::Unlimited {
                 return Some(module)
             }
 
@@ -556,7 +754,7 @@ async fn populate_storage_sizes(
                     Some(module)
                 }
                 Err(e) => {
-                    if config.panic_on_module_load_failure {
+                    if panic_on_failure {
                         panic!(
                             "Module [{}] failed to look up namespace byte size: {e}",
                             module.name
@@ -583,7 +781,6 @@ pub async fn load(config: &Configuration, storage: Arc<Storage>) -> Result<Plaid
     let module_paths = fs::read_dir(config.module_dir.clone())
         .unwrap()
         .collect::<Vec<_>>();
-    let mut modules = PlaidModules::default();
     let byte_secrets = read_and_configure_secrets(&config.secrets);
 
     match config.compiler_backend {
@@ -631,24 +828,9 @@ pub async fn load(config: &Configuration, storage: Arc<Storage>) -> Result<Plaid
                 }
             }
 
-            let type_ = if let Some(type_) = config.log_type_overrides.get(&filename) {
-                type_.to_string()
-            } else {
-                let type_: Vec<&str> = filename.split('_').collect();
-                type_[0].to_string()
-            };
-
-            let filename_without_ext = filename.trim_end_matches(".wasm");
-            if !config.log_type_overrides.contains_key(&filename) && filename_without_ext != type_ {
-                warn!(
-                    "Module [{filename}] assigned log type [{type_}] (inferred from first segment before '_'). \
-                     If you expected log type [{filename_without_ext}], add to [loading.log_type_overrides]: \
-                     \"{filename}\" = \"{filename_without_ext}\""
-                );
-            }
-
+            let type_ = module_log_type(config, &filename);
             let test_mode = config.test_mode && !config.test_mode_exemptions.contains(&filename);
-            
+
             let mut plaid_module = match PlaidModule::compile(
                 &filename,
                 &config.computation_amount,
@@ -677,7 +859,7 @@ pub async fn load(config: &Configuration, storage: Arc<Storage>) -> Result<Plaid
                 .map(PersistentResponse::new);
 
             plaid_module.persistent_response = persistent_response;
-            plaid_module.secrets = byte_secrets.get(&type_).map(|x| x.clone());
+            plaid_module.secrets = byte_secrets.get(&type_).cloned();
             plaid_module.accessory_data = module_accessory_data(config, &plaid_module.name, &type_);
 
             info!("Finished loading module [{filename}]");
@@ -689,30 +871,48 @@ pub async fn load(config: &Configuration, storage: Arc<Storage>) -> Result<Plaid
     // module, so these lookups are performed concurrently rather than one at a time. With the
     // default in-memory backend there is nothing to count, so every module keeps its default of
     // zero.
-    let loaded_modules = populate_storage_sizes(loaded_modules, storage.clone(), config).await;
+    let loaded_modules = populate_storage_sizes(
+        loaded_modules,
+        storage.clone(),
+        config.panic_on_module_load_failure,
+    )
+    .await;
 
-    for module in loaded_modules {
+    for module in &loaded_modules {
         module.log_load_info();
-
-        let type_ = module.logtype.clone();
-        let filename = module.name.clone();
-        let plaid_module = Arc::new(module);
-
-        if let Some(mods) = modules.channels.get_mut(&type_) {
-            mods.push(plaid_module.clone());
-        } else {
-            modules.channels.insert(type_, vec![plaid_module.clone()]);
-        }
-
-        modules.modules.insert(filename, plaid_module);
     }
 
-    Ok(modules)
+    Ok(PlaidModules::from_modules(loaded_modules))
+}
+
+/// Determine the log type for a module filename.
+///
+/// A configured `log_type_override` always wins. Otherwise we keep the
+/// historical Plaid behaviour: the log type is the first underscore-separated
+/// segment of the filename.
+pub(crate) fn module_log_type(config: &Configuration, filename: &str) -> String {
+    let type_ = if let Some(type_) = config.log_type_overrides.get(filename) {
+        type_.to_string()
+    } else {
+        let type_: Vec<&str> = filename.split('_').collect();
+        type_[0].to_string()
+    };
+
+    let filename_without_ext = filename.trim_end_matches(".wasm");
+    if !config.log_type_overrides.contains_key(filename) && filename_without_ext != type_ {
+        warn!(
+            "Module [{filename}] assigned log type [{type_}] (inferred from first segment before '_'). \
+             If you expected log type [{filename_without_ext}], add to [loading.log_type_overrides]: \
+             \"{filename}\" = \"{filename_without_ext}\""
+        );
+    }
+
+    type_
 }
 
 /// Read the loading configuration and some data about the module, and return the optional
 /// accessory data that the module will have access to.
-fn module_accessory_data(
+pub(crate) fn module_accessory_data(
     config: &Configuration,
     filename: &str,
     logtype: &str,
@@ -749,4 +949,145 @@ fn module_accessory_data(
     }
 
     accessory_data
+}
+
+// These tests build a `PlaidModule` through a real Wasmer engine, which needs a
+// compiler backend. Gate them on `cranelift` so LLVM-only builds
+// (`--no-default-features --features llvm,sled`) can still compile the test
+// target: the production Cranelift import above is gated the same way.
+#[cfg(all(test, feature = "cranelift"))]
+mod cache_pin_tests {
+    use super::*;
+    use crate::cache::CacheBackend;
+    use wasmer::{
+        sys::{Cranelift, EngineBuilder},
+        Module, Store,
+    };
+
+    // A stub module, just enough to be compiled and wrapped in a PlaidModule.
+    fn test_module(name: &str) -> Arc<PlaidModule> {
+        let store = Store::default();
+        let wasm = &[
+            0, 97, 115, 109, // \0ASM - magic
+            1, 0, 0, 0, //  0x01 - version
+        ];
+        let engine = EngineBuilder::new(Cranelift::default());
+        let module = Module::new(&store, wasm).unwrap();
+
+        Arc::new(PlaidModule {
+            name: name.to_string(),
+            logtype: "test".to_string(),
+            digest: String::new(),
+            module,
+            engine: engine.into(),
+            computation_limit: 0,
+            page_limit: 0,
+            storage_current: Default::default(),
+            cache: Default::default(),
+            storage_limit: LimitValue::Unlimited,
+            accessory_data: Default::default(),
+            secrets: Default::default(),
+            persistent_response: Default::default(),
+            test_mode: true,
+        })
+    }
+
+    async fn test_cache() -> Cache {
+        Cache::new(
+            HashMap::new(),
+            crate::cache::Config {
+                cache_entries: LimitedAmount {
+                    default: 10,
+                    log_type: HashMap::new(),
+                    module_overrides: HashMap::new(),
+                },
+                backend: Some(CacheBackend::InMemory),
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn pinning_a_cache_handle_is_idempotent() {
+        let cache = test_cache().await;
+        let module = test_module("rule.wasm");
+        let modules = PlaidModules::from_arcs(vec![module.clone()]);
+
+        modules.pin_cache_handles(&cache);
+        let handle = module.cache.get().cloned().unwrap();
+        handle.put("k", "v").await.unwrap();
+
+        // Pinning again must not replace the namespace the generation owns.
+        modules.pin_cache_handles(&cache);
+        assert!(Arc::ptr_eq(&handle, module.cache.get().unwrap()));
+        assert_eq!(handle.get("k").await.unwrap().as_deref(), Some("v"));
+    }
+
+    #[tokio::test]
+    async fn a_retired_generation_keeps_its_handle_but_a_new_one_starts_empty() {
+        let cache = test_cache().await;
+
+        let old = test_module("rule.wasm");
+        PlaidModules::from_arcs(vec![old.clone()]).pin_cache_handles(&cache);
+        let old_handle = old.cache.get().cloned().unwrap();
+        old_handle.put("k", "v").await.unwrap();
+
+        cache.retire_module("rule.wasm").await.unwrap();
+
+        // A message still holding the retired generation keeps its cache.
+        assert_eq!(old_handle.get("k").await.unwrap().as_deref(), Some("v"));
+
+        // The generation that replaces it starts from an empty namespace.
+        let new = test_module("rule.wasm");
+        PlaidModules::from_arcs(vec![new.clone()]).pin_cache_handles(&cache);
+        let new_handle = new.cache.get().cloned().unwrap();
+        assert!(!Arc::ptr_eq(&old_handle, &new_handle));
+        assert_eq!(new_handle.get("k").await.unwrap(), None);
+    }
+}
+
+#[cfg(all(test, feature = "cranelift"))]
+mod compile_tests {
+    use super::*;
+
+    fn limited_amount(default: u64) -> LimitedAmount {
+        LimitedAmount {
+            default,
+            log_type: HashMap::new(),
+            module_overrides: HashMap::new(),
+        }
+    }
+
+    fn compile_wasm(bytes: Vec<u8>) -> Result<PlaidModule, Errors> {
+        PlaidModule::compile(
+            "test_rule.wasm",
+            &limited_amount(10),
+            &limited_amount(10),
+            &LimitableAmount {
+                default: LimitValue::Unlimited,
+                log_type: HashMap::new(),
+                module_overrides: HashMap::new(),
+            },
+            bytes,
+            "test",
+            false,
+            &CompilerBackend::Cranelift,
+        )
+    }
+
+    #[test]
+    fn compile_rejects_a_module_without_the_required_exports() {
+        // A bare WASM header compiles to a valid, empty module: no memory and
+        // no entrypoint. Such a module must not be loadable, because every
+        // invocation would fail during preparation for execution.
+        let empty_wasm = vec![0, 97, 115, 109, 1, 0, 0, 0];
+        let error = compile_wasm(empty_wasm)
+            .err()
+            .expect("module must be rejected");
+        assert!(matches!(
+            error,
+            Errors::MissingMemoryExport | Errors::MissingEntrypointExport
+        ));
+    }
 }
