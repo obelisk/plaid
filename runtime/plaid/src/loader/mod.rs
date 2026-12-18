@@ -39,7 +39,7 @@ use wasmer::sys::LLVM;
 #[cfg(feature = "cranelift")]
 use wasmer::sys::Cranelift;
 
-use wasmer::{sys::BaseTunables, Engine, Module, Pages};
+use wasmer::{sys::BaseTunables, Engine, ExternType, Module, Pages, Type};
 use wasmer_middlewares::Metering;
 
 use crate::cache::{Cache, CacheHandle};
@@ -443,6 +443,33 @@ impl PlaidModule {
         // Compile the module using the middleware and tunables we just set up
         let mut module = Module::new(&engine, module_bytes).map_err(Errors::CompileError)?;
         module.set_name(&filename);
+
+        // The executor requires a `memory` export and an `entrypoint: () -> i32`
+        // function before it can run a module. A module that compiles but does
+        // not export them would load and then fail every single invocation, so
+        // both the boot loader and hot reload reject it here. For hot reload
+        // this is what keeps a broken replacement from discarding the working
+        // rule: the candidate fails to compile, so the last known good version
+        // stays live and the reload is retried on the next poll.
+        let mut has_memory = false;
+        let mut has_entrypoint = false;
+        for export in module.exports() {
+            match (export.name(), export.ty()) {
+                ("memory", ExternType::Memory(_)) => has_memory = true,
+                ("entrypoint", ExternType::Function(function_type)) => {
+                    has_entrypoint = function_type.params().is_empty()
+                        && function_type.results().len() == 1
+                        && function_type.results()[0] == Type::I32;
+                }
+                _ => {}
+            }
+        }
+        if !has_memory {
+            return Err(Errors::MissingMemoryExport);
+        }
+        if !has_entrypoint {
+            return Err(Errors::MissingEntrypointExport);
+        }
 
         // Check if the module uses storage and validate that every import the module requires
         // can be satisfied
@@ -924,7 +951,11 @@ pub(crate) fn module_accessory_data(
     accessory_data
 }
 
-#[cfg(test)]
+// These tests build a `PlaidModule` through a real Wasmer engine, which needs a
+// compiler backend. Gate them on `cranelift` so LLVM-only builds
+// (`--no-default-features --features llvm,sled`) can still compile the test
+// target: the production Cranelift import above is gated the same way.
+#[cfg(all(test, feature = "cranelift"))]
 mod cache_pin_tests {
     use super::*;
     use crate::cache::CacheBackend;
@@ -1013,5 +1044,50 @@ mod cache_pin_tests {
         let new_handle = new.cache.get().cloned().unwrap();
         assert!(!Arc::ptr_eq(&old_handle, &new_handle));
         assert_eq!(new_handle.get("k").await.unwrap(), None);
+    }
+}
+
+#[cfg(all(test, feature = "cranelift"))]
+mod compile_tests {
+    use super::*;
+
+    fn limited_amount(default: u64) -> LimitedAmount {
+        LimitedAmount {
+            default,
+            log_type: HashMap::new(),
+            module_overrides: HashMap::new(),
+        }
+    }
+
+    fn compile_wasm(bytes: Vec<u8>) -> Result<PlaidModule, Errors> {
+        PlaidModule::compile(
+            "test_rule.wasm",
+            &limited_amount(10),
+            &limited_amount(10),
+            &LimitableAmount {
+                default: LimitValue::Unlimited,
+                log_type: HashMap::new(),
+                module_overrides: HashMap::new(),
+            },
+            bytes,
+            "test",
+            false,
+            &CompilerBackend::Cranelift,
+        )
+    }
+
+    #[test]
+    fn compile_rejects_a_module_without_the_required_exports() {
+        // A bare WASM header compiles to a valid, empty module: no memory and
+        // no entrypoint. Such a module must not be loadable, because every
+        // invocation would fail during preparation for execution.
+        let empty_wasm = vec![0, 97, 115, 109, 1, 0, 0, 0];
+        let error = compile_wasm(empty_wasm)
+            .err()
+            .expect("module must be rejected");
+        assert!(matches!(
+            error,
+            Errors::MissingMemoryExport | Errors::MissingEntrypointExport
+        ));
     }
 }

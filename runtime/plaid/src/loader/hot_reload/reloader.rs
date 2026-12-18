@@ -424,6 +424,23 @@ impl Reloader {
             new_pr.data = old_pr.data.clone();
         }
 
+        // Storage accounting belongs to the namespace and is shared by every
+        // live version of the rule, including versions that are still running
+        // from before a reload, so a replacement never gets a second counter.
+        //
+        // This deliberately runs before the cache namespace is provisioned: a
+        // rule whose storage preparation fails is dropped here and never enters
+        // the registry, so nothing would ever retire a namespace created for
+        // it. Provisioning only after this point keeps failed additions from
+        // leaving orphaned namespaces behind.
+        let mut modules = populate_storage_sizes(vec![module], self.storage.clone(), false).await;
+        let module = modules.pop().ok_or_else(|| {
+            HotReloadError::Storage(format!(
+                "could not determine storage usage for rule [{}]",
+                entry.name
+            ))
+        })?;
+
         // Pin the cache namespace to this generation. A replacement inherits the
         // namespace of the version it replaces so its cache survives the reload;
         // a rule that is added or re-added takes whatever the provider currently
@@ -439,16 +456,7 @@ impl Reloader {
             let _ = module.cache.set(handle);
         }
 
-        // Storage accounting belongs to the namespace and is shared by every
-        // live version of the rule, including versions that are still running
-        // from before a reload, so a replacement never gets a second counter.
-        let mut modules = populate_storage_sizes(vec![module], self.storage.clone(), false).await;
-        modules.pop().ok_or_else(|| {
-            HotReloadError::Storage(format!(
-                "could not determine storage usage for rule [{}]",
-                entry.name
-            ))
-        })
+        Ok(module)
     }
 }
 

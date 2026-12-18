@@ -10,6 +10,8 @@ pub enum Errors {
     NotEnoughValidSignatures(usize, usize),
     FileError(std::io::Error),
     MissingFunction(String),
+    MissingMemoryExport,
+    MissingEntrypointExport,
     StorageError(StorageError),
 }
 
@@ -30,6 +32,13 @@ impl Display for Errors {
             Self::MissingFunction(name) => {
                 write!(f, "Module imports unknown host function: {name}")
             }
+            Self::MissingMemoryExport => {
+                write!(f, "Module does not export a 'memory' memory")
+            }
+            Self::MissingEntrypointExport => write!(
+                f,
+                "Module does not export an 'entrypoint' function of type () -> i32"
+            ),
             Self::StorageError(e) => write!(
                 f,
                 "Plaid encountered a storage error during module load: {e}"
