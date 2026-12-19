@@ -233,6 +233,26 @@ secret_key = ""
 # uri = "https://dedicated-solana-node"
 # name = "Dedicated Solana node"
 
+# BLOCKCHAIN STELLAR EXAMPLE CONFIGURATION
+# [apis."blockchain"."stellar"]
+# timeout_millis = 10000
+
+# Network keys are parsed by name: "mainnet" or "testnet".
+# [apis."blockchain"."stellar".routing]
+# type = "nodes"
+# max_retries = 5
+
+# [apis."blockchain"."stellar".routing.chains.testnet]
+# selection_strategy = "RoundRobin"
+
+# [[apis."blockchain"."stellar".routing.chains.testnet.nodes]]
+# uri = "https://soroban-testnet.stellar.org"
+# name = "Stellar Testnet RPC 1"
+
+# [[apis."blockchain"."stellar".routing.chains.testnet.nodes]]
+# uri = "https://some-other-stellar-rpc"
+# name = "Stellar Testnet RPC 2"
+
 # KMS USING IAM
 
 # [apis."aws"]

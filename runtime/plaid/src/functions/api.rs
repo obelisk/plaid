@@ -833,6 +833,37 @@ impl_new_sub_module_function_with_error_buffer!(
     ALLOW_IN_TEST_MODE
 );
 
+impl_new_sub_module_function_with_error_buffer!(
+    blockchain,
+    stellar,
+    send_transaction,
+    DISALLOW_IN_TEST_MODE
+);
+impl_new_sub_module_function_with_error_buffer!(
+    blockchain,
+    stellar,
+    simulate_transaction,
+    ALLOW_IN_TEST_MODE
+);
+impl_new_sub_module_function_with_error_buffer!(
+    blockchain,
+    stellar,
+    get_transaction,
+    ALLOW_IN_TEST_MODE
+);
+impl_new_sub_module_function_with_error_buffer!(
+    blockchain,
+    stellar,
+    get_ledger_entries,
+    ALLOW_IN_TEST_MODE
+);
+impl_new_sub_module_function_with_error_buffer!(
+    blockchain,
+    stellar,
+    get_latest_ledger,
+    ALLOW_IN_TEST_MODE
+);
+
 // Bloom filter functions
 impl_new_function_with_error_buffer!(bloom_filter, build_with_items, ALLOW_IN_TEST_MODE);
 
@@ -1117,6 +1148,11 @@ define_api_functions! {
         "blockchain_solana_get_recent_prioritization_fees" => blockchain_solana_get_recent_prioritization_fees,
         "blockchain_solana_simulate_transaction"           => blockchain_solana_simulate_transaction,
         "blockchain_solana_get_signatures_for_address"     => blockchain_solana_get_signatures_for_address,
+        "blockchain_stellar_send_transaction"               => blockchain_stellar_send_transaction,
+        "blockchain_stellar_simulate_transaction"           => blockchain_stellar_simulate_transaction,
+        "blockchain_stellar_get_transaction"                => blockchain_stellar_get_transaction,
+        "blockchain_stellar_get_ledger_entries"             => blockchain_stellar_get_ledger_entries,
+        "blockchain_stellar_get_latest_ledger"              => blockchain_stellar_get_latest_ledger,
 
         // Bloomfilter calls
         "bloom_filter_build_with_items" => bloom_filter_build_with_items,
