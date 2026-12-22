@@ -3,7 +3,10 @@ mod utils;
 
 use std::fmt::Display;
 
-pub use utils::{parse_basic_rpc_response, parse_detailed_rpc_response, EvmError};
+pub use crate::blockchain::{
+    parse_rpc_response as parse_detailed_rpc_response, RpcError as EvmError,
+};
+pub use utils::parse_basic_rpc_response;
 
 use crate::{
     blockchain::evm::types::{
@@ -12,6 +15,7 @@ use crate::{
         GetBlockRequest, GetFeeHistoryRequest, GetGasPriceRequest, GetLogsRequest,
         GetTransactionRequest, TransactionReceipt,
     },
+    blockchain::finish,
     PlaidFunctionError,
 };
 
@@ -47,16 +51,7 @@ pub fn get_transaction_by_hash(
         )
     };
 
-    if res < 0 {
-        return Err(res.into());
-    }
-
-    return_buffer.truncate(res as usize);
-
-    match std::str::from_utf8(&return_buffer) {
-        Ok(x) => Ok(serde_json::from_str(x).map_err(|_| PlaidFunctionError::InternalApiError)?),
-        Err(_) => Err(PlaidFunctionError::InternalApiError),
-    }
+    finish(res, return_buffer)
 }
 
 /// Returns the receipt of a transaction by transaction hash.
@@ -88,16 +83,7 @@ pub fn get_transaction_receipt(
         )
     };
 
-    if res < 0 {
-        return Err(res.into());
-    }
-
-    return_buffer.truncate(res as usize);
-
-    match std::str::from_utf8(&return_buffer) {
-        Ok(x) => Ok(serde_json::from_str(x).map_err(|_| PlaidFunctionError::InternalApiError)?),
-        Err(_) => Err(PlaidFunctionError::InternalApiError),
-    }
+    finish(res, return_buffer)
 }
 
 /// Creates new message call transaction or a contract creation for signed transactions.
@@ -129,16 +115,7 @@ pub fn send_raw_transaction(
         )
     };
 
-    if res < 0 {
-        return Err(res.into());
-    }
-
-    return_buffer.truncate(res as usize);
-
-    match std::str::from_utf8(&return_buffer) {
-        Ok(x) => Ok(serde_json::from_str(x).map_err(|_| PlaidFunctionError::InternalApiError)?),
-        Err(_) => Err(PlaidFunctionError::InternalApiError),
-    }
+    finish(res, return_buffer)
 }
 
 /// Returns the number of transactions sent from an address.
@@ -172,16 +149,7 @@ pub fn get_transaction_count(
         )
     };
 
-    if res < 0 {
-        return Err(res.into());
-    }
-
-    return_buffer.truncate(res as usize);
-
-    match std::str::from_utf8(&return_buffer) {
-        Ok(x) => Ok(serde_json::from_str(x).map_err(|_| PlaidFunctionError::InternalApiError)?),
-        Err(_) => Err(PlaidFunctionError::InternalApiError),
-    }
+    finish(res, return_buffer)
 }
 
 /// Returns the balance of an address.
@@ -215,16 +183,7 @@ pub fn get_balance(
         )
     };
 
-    if res < 0 {
-        return Err(res.into());
-    }
-
-    return_buffer.truncate(res as usize);
-
-    match std::str::from_utf8(&return_buffer) {
-        Ok(x) => Ok(serde_json::from_str(x).map_err(|_| PlaidFunctionError::InternalApiError)?),
-        Err(_) => Err(PlaidFunctionError::InternalApiError),
-    }
+    finish(res, return_buffer)
 }
 
 /// Generates and returns an estimate of how much gas is necessary to allow the transaction to complete.
@@ -251,16 +210,7 @@ pub fn estimate_gas(request: EstimateGasRequest) -> Result<BasicRpcResponse, Pla
         )
     };
 
-    if res < 0 {
-        return Err(res.into());
-    }
-
-    return_buffer.truncate(res as usize);
-
-    match std::str::from_utf8(&return_buffer) {
-        Ok(x) => Ok(serde_json::from_str(x).map_err(|_| PlaidFunctionError::InternalApiError)?),
-        Err(_) => Err(PlaidFunctionError::InternalApiError),
-    }
+    finish(res, return_buffer)
 }
 
 /// Executes a new message call immediately without creating a transaction on the blockchain.
@@ -298,16 +248,7 @@ pub fn eth_call(
         )
     };
 
-    if res < 0 {
-        return Err(res.into());
-    }
-
-    return_buffer.truncate(res as usize);
-
-    match std::str::from_utf8(&return_buffer) {
-        Ok(x) => Ok(serde_json::from_str(x).map_err(|_| PlaidFunctionError::InternalApiError)?),
-        Err(_) => Err(PlaidFunctionError::InternalApiError),
-    }
+    finish(res, return_buffer)
 }
 
 /// Returns an estimate of the current price per gas in wei.
@@ -335,16 +276,7 @@ pub fn gas_price(chain_id: impl Into<ChainId>) -> Result<BasicRpcResponse, Plaid
         )
     };
 
-    if res < 0 {
-        return Err(res.into());
-    }
-
-    return_buffer.truncate(res as usize);
-
-    match std::str::from_utf8(&return_buffer) {
-        Ok(x) => Ok(serde_json::from_str(x).map_err(|_| PlaidFunctionError::InternalApiError)?),
-        Err(_) => Err(PlaidFunctionError::InternalApiError),
-    }
+    finish(res, return_buffer)
 }
 
 /// Returns an array of all logs matching a given filter object.
@@ -382,16 +314,7 @@ pub fn get_logs(
         )
     };
 
-    if res < 0 {
-        return Err(res.into());
-    }
-
-    return_buffer.truncate(res as usize);
-
-    match std::str::from_utf8(&return_buffer) {
-        Ok(x) => Ok(serde_json::from_str(x).map_err(|_| PlaidFunctionError::InternalApiError)?),
-        Err(_) => Err(PlaidFunctionError::InternalApiError),
-    }
+    finish(res, return_buffer)
 }
 
 /// Returns information about a block by block number or tag
@@ -425,16 +348,7 @@ pub fn get_block(
         )
     };
 
-    if res < 0 {
-        return Err(res.into());
-    }
-
-    return_buffer.truncate(res as usize);
-
-    match std::str::from_utf8(&return_buffer) {
-        Ok(x) => Ok(serde_json::from_str(x).map_err(|_| PlaidFunctionError::InternalApiError)?),
-        Err(_) => Err(PlaidFunctionError::InternalApiError),
-    }
+    finish(res, return_buffer)
 }
 
 /// Returns historical fee market data for up to `block_count` blocks ending at `block_tag`.
@@ -473,16 +387,7 @@ pub fn get_fee_history(
         )
     };
 
-    if res < 0 {
-        return Err(res.into());
-    }
-
-    return_buffer.truncate(res as usize);
-
-    match std::str::from_utf8(&return_buffer) {
-        Ok(x) => Ok(serde_json::from_str(x).map_err(|_| PlaidFunctionError::InternalApiError)?),
-        Err(_) => Err(PlaidFunctionError::InternalApiError),
-    }
+    finish(res, return_buffer)
 }
 
 /// Broadcasts a signed transaction and polls for its receipt until it is mined
@@ -526,14 +431,5 @@ pub fn confirm_transaction(
         )
     };
 
-    if res < 0 {
-        return Err(res.into());
-    }
-
-    return_buffer.truncate(res as usize);
-
-    match std::str::from_utf8(&return_buffer) {
-        Ok(x) => Ok(serde_json::from_str(x).map_err(|_| PlaidFunctionError::InternalApiError)?),
-        Err(_) => Err(PlaidFunctionError::InternalApiError),
-    }
+    finish(res, return_buffer)
 }

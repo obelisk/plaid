@@ -275,6 +275,24 @@ secret_key = ""
 # name = "Solana Devnet RPC 2"
 
 
+# BLOCKCHAIN STELLAR EXAMPLE CONFIGURATION
+# [apis."blockchain"."stellar"]
+# max_retries = 5
+# timeout_millis = 10000
+
+# Network keys are parsed by name: "mainnet" or "testnet".
+# [apis."blockchain"."stellar".chains.testnet]
+# selection_strategy = "RoundRobin"
+
+# [[apis."blockchain"."stellar".chains.testnet.nodes]]
+# uri = "https://soroban-testnet.stellar.org"
+# name = "Stellar Testnet RPC 1"
+
+# [[apis."blockchain"."stellar".chains.testnet.nodes]]
+# uri = "https://some-other-stellar-rpc"
+# name = "Stellar Testnet RPC 2"
+
+
 # KMS USING IAM
 
 # [apis."aws"]

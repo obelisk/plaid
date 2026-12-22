@@ -3,6 +3,8 @@ use std::borrow::Cow;
 use std::fmt::{self, Display};
 use std::str::FromStr;
 
+pub use crate::blockchain::{JsonRpcError, RpcResponse as SolanaRpcResponse};
+
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum Cluster {
     Mainnet,
@@ -126,29 +128,6 @@ impl From<UnvalidatedSignature> for String {
     fn from(s: UnvalidatedSignature) -> String {
         s.0
     }
-}
-
-/// A JSON-RPC error object, as returned by Solana nodes.
-#[derive(Deserialize, Debug, Clone)]
-pub struct JsonRpcError {
-    /// Error code indicating the type of failure.
-    pub code: i32,
-    /// Human-readable error message.
-    pub message: String,
-    /// Additional, method-specific error data (shape varies).
-    pub data: Option<serde_json::Value>,
-}
-
-/// A Solana JSON-RPC response envelope.
-///
-/// Result shapes vary widely across methods, so `result` is surfaced as a raw
-/// [`serde_json::Value`]. Use [`super::parse_rpc_response`] to extract a typed result.
-#[derive(Deserialize, Debug, Clone)]
-pub struct SolanaRpcResponse {
-    /// Present if the call failed.
-    pub error: Option<JsonRpcError>,
-    /// Present if the call succeeded.
-    pub result: Option<serde_json::Value>,
 }
 
 /// Submits a fully-signed transaction to a cluster.

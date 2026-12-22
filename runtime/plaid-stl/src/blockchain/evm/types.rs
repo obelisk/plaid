@@ -5,6 +5,8 @@ use std::{
 
 use serde::{de, Deserialize, Serialize};
 
+pub use crate::blockchain::{JsonRpcError, RpcResponse as DetailedRpcResponse};
+
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct ChainId(u64);
 
@@ -51,17 +53,6 @@ pub struct GetTransactionRequest {
     pub hash: String,
 }
 
-/// Represents the error details in a failed JSON-RPC call.
-#[derive(Deserialize, Debug, Clone)]
-pub struct JsonRpcError {
-    /// Error code indicating the type of failure.
-    pub code: i32,
-    /// Human-readable error message.
-    pub message: String,
-    /// Additional data related to the error.
-    pub data: Option<String>,
-}
-
 /// Basic structure of a JSON-RPC response.
 #[derive(Deserialize, Debug, Clone)]
 pub struct BasicRpcResponse {
@@ -69,14 +60,6 @@ pub struct BasicRpcResponse {
     pub error: Option<JsonRpcError>,
     /// Optional result, if the call was successful.
     pub result: Option<String>,
-}
-
-#[derive(Deserialize, Debug, Clone)]
-pub struct DetailedRpcResponse {
-    /// Optional error details, if the call failed.
-    pub error: Option<JsonRpcError>,
-    /// Optional result, if the call was successful.
-    pub result: Option<serde_json::Value>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]

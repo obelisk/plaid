@@ -1,9 +1,8 @@
 pub mod types;
-mod utils;
 
 use std::borrow::Cow;
 
-pub use utils::{parse_rpc_response, SolanaError};
+pub use crate::blockchain::{parse_rpc_response, RpcError as SolanaError};
 
 use crate::blockchain::solana::types::{
     Cluster, ClusterRequest, GetBlockRequest, GetFeeForMessageRequest,
@@ -13,8 +12,8 @@ use crate::blockchain::solana::types::{
     ProgramAccountsFilters, PubkeyRequest, SendTransactionRequest, SolanaRpcResponse,
     UnvalidatedPubkey, UnvalidatedSignature,
 };
+use crate::blockchain::{finish, serialize_request};
 use crate::PlaidFunctionError;
-use serde::Serialize;
 
 /// Buffer size for Solana RPC responses.
 ///
@@ -478,21 +477,4 @@ pub fn get_signatures_for_address(
         )
     };
     finish(res, buffer)
-}
-
-/// Serialize a request type to the JSON the host expects.
-fn serialize_request<R: Serialize>(request: &R) -> Result<String, PlaidFunctionError> {
-    serde_json::to_string(request).map_err(|_| PlaidFunctionError::ErrorCouldNotSerialize)
-}
-
-/// Interpret the host return code + buffer as a parsed JSON-RPC envelope.
-fn finish(res: i32, mut buffer: Vec<u8>) -> Result<SolanaRpcResponse, PlaidFunctionError> {
-    if res < 0 {
-        return Err(res.into());
-    }
-    buffer.truncate(res as usize);
-    match std::str::from_utf8(&buffer) {
-        Ok(x) => serde_json::from_str(x).map_err(|_| PlaidFunctionError::InternalApiError),
-        Err(_) => Err(PlaidFunctionError::InternalApiError),
-    }
 }
