@@ -2,54 +2,20 @@ pub mod types;
 
 use std::borrow::Cow;
 
-use serde::{de::DeserializeOwned, Serialize};
-
 use crate::blockchain::stellar::types::{
-    GetLedgerEntriesRequest, GetTransactionRequest, Network, NetworkRequest, StellarRpcResponse,
-    TransactionRequest,
+    GetLedgerEntriesRequest, GetTransactionRequest, Network, NetworkRequest, TransactionRequest,
 };
+use crate::blockchain::{finish, serialize_request, RpcResponse};
 use crate::PlaidFunctionError;
 
 /// Simulation results carry the full footprint and events, so leave room.
 const RETURN_BUFFER_SIZE: usize = 1024 * 1024; // 1 MiB
 
-/// Errors surfaced when interpreting a Stellar RPC response on the guest side.
-#[derive(Debug)]
-pub enum StellarError {
-    /// The `result` could not be deserialized into the requested type.
-    FailedToDeserialize(serde_json::Error),
-    /// The node returned a JSON-RPC error.
-    RpcError {
-        code: i32,
-        message: String,
-        data: Option<serde_json::Value>,
-    },
-    /// The response had neither a `result` nor an `error`.
-    UnexpectedResponseFormat,
-}
-
-/// Extracts and deserializes the `result` of a Stellar RPC response into `T`.
-pub fn parse_rpc_response<T: DeserializeOwned>(
-    response: StellarRpcResponse,
-) -> Result<T, StellarError> {
-    match (response.error, response.result) {
-        (Some(error), _) => Err(StellarError::RpcError {
-            code: error.code,
-            message: error.message,
-            data: error.data,
-        }),
-        (_, Some(result)) => {
-            serde_json::from_value(result).map_err(StellarError::FailedToDeserialize)
-        }
-        _ => Err(StellarError::UnexpectedResponseFormat),
-    }
-}
-
 /// Submits a signed base64 `TransactionEnvelope` (`sendTransaction`).
 pub fn send_transaction(
     transaction: impl AsRef<str>,
     network: Network,
-) -> Result<StellarRpcResponse, PlaidFunctionError> {
+) -> Result<RpcResponse, PlaidFunctionError> {
     extern "C" {
         new_host_function_with_error_buffer!(blockchain_stellar, send_transaction);
     }
@@ -74,7 +40,7 @@ pub fn send_transaction(
 pub fn simulate_transaction(
     transaction: impl AsRef<str>,
     network: Network,
-) -> Result<StellarRpcResponse, PlaidFunctionError> {
+) -> Result<RpcResponse, PlaidFunctionError> {
     extern "C" {
         new_host_function_with_error_buffer!(blockchain_stellar, simulate_transaction);
     }
@@ -98,7 +64,7 @@ pub fn simulate_transaction(
 pub fn get_transaction(
     hash: impl AsRef<str>,
     network: Network,
-) -> Result<StellarRpcResponse, PlaidFunctionError> {
+) -> Result<RpcResponse, PlaidFunctionError> {
     extern "C" {
         new_host_function_with_error_buffer!(blockchain_stellar, get_transaction);
     }
@@ -123,7 +89,7 @@ pub fn get_transaction(
 pub fn get_ledger_entries(
     keys: &[String],
     network: Network,
-) -> Result<StellarRpcResponse, PlaidFunctionError> {
+) -> Result<RpcResponse, PlaidFunctionError> {
     extern "C" {
         new_host_function_with_error_buffer!(blockchain_stellar, get_ledger_entries);
     }
@@ -144,7 +110,7 @@ pub fn get_ledger_entries(
 }
 
 /// Returns the latest ledger sequence and protocol version (`getLatestLedger`).
-pub fn get_latest_ledger(network: Network) -> Result<StellarRpcResponse, PlaidFunctionError> {
+pub fn get_latest_ledger(network: Network) -> Result<RpcResponse, PlaidFunctionError> {
     extern "C" {
         new_host_function_with_error_buffer!(blockchain_stellar, get_latest_ledger);
     }
@@ -159,20 +125,4 @@ pub fn get_latest_ledger(network: Network) -> Result<StellarRpcResponse, PlaidFu
         )
     };
     finish(res, buffer)
-}
-
-fn serialize_request<R: Serialize>(request: &R) -> Result<String, PlaidFunctionError> {
-    serde_json::to_string(request).map_err(|_| PlaidFunctionError::ErrorCouldNotSerialize)
-}
-
-/// Interpret the host return code + buffer as a parsed JSON-RPC envelope.
-fn finish(res: i32, mut buffer: Vec<u8>) -> Result<StellarRpcResponse, PlaidFunctionError> {
-    if res < 0 {
-        return Err(res.into());
-    }
-    buffer.truncate(res as usize);
-    match std::str::from_utf8(&buffer) {
-        Ok(x) => serde_json::from_str(x).map_err(|_| PlaidFunctionError::InternalApiError),
-        Err(_) => Err(PlaidFunctionError::InternalApiError),
-    }
 }

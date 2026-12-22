@@ -31,23 +31,6 @@ impl FromStr for Network {
     }
 }
 
-/// A JSON-RPC error object, as returned by Stellar RPC.
-#[derive(Deserialize, Debug, Clone)]
-pub struct JsonRpcError {
-    pub code: i32,
-    pub message: String,
-    pub data: Option<serde_json::Value>,
-}
-
-/// A Stellar RPC response envelope. Use [`super::parse_rpc_response`] for a typed result.
-#[derive(Deserialize, Debug, Clone)]
-pub struct StellarRpcResponse {
-    /// Present if the call failed.
-    pub error: Option<JsonRpcError>,
-    /// Present if the call succeeded.
-    pub result: Option<serde_json::Value>,
-}
-
 /// A request that only names the network (`getLatestLedger`).
 #[derive(Serialize, Deserialize)]
 pub struct NetworkRequest {
