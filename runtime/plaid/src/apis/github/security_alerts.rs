@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use http::HeaderMap;
 use plaid_stl::github::{GetCodeScanningAlertsParams, GetDependabotAlertsParams, GithubApiWrapper};
 
 use crate::{
@@ -37,26 +36,6 @@ fn take_from_page(collected: usize, page_len: usize) -> usize {
     page_len.min(MAX_ALERTS.saturating_sub(collected))
 }
 
-/// The `next` URL advertised by GitHub's `Link` response header, if any.
-fn next_link(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(http::header::LINK)?
-        .to_str()
-        .ok()?
-        .split(',')
-        .find_map(|link| {
-            let (url, params) = link.split_once(';')?;
-            let url = url.trim().strip_prefix('<')?.strip_suffix('>')?;
-            let is_next = params.split(';').any(|param| {
-                param
-                    .trim()
-                    .strip_prefix("rel=")
-                    .is_some_and(|rel| rel.trim_matches('"').split(' ').any(|r| r == "next"))
-            });
-            is_next.then_some(url)
-        })
-}
-
 impl Github {
     /// Walk every page of a GitHub alerts endpoint, collecting up to `MAX_ALERTS` alerts.
     ///
@@ -76,7 +55,7 @@ impl Github {
         let mut page_number = 1u32;
 
         loop {
-            let (status, body, headers) = self
+            let (status, body, next) = self
                 .make_get_request(client_id, address.clone(), None, module.clone())
                 .await?;
             let body = match body {
@@ -100,7 +79,7 @@ impl Github {
             }
 
             match pagination {
-                Pagination::Link => match next_link(&headers) {
+                Pagination::Link => match next {
                     Some(next) => {
                         // We are at the cap and GitHub says there is another page, so there is
                         // data we are not returning.
@@ -110,7 +89,7 @@ impl Github {
                             );
                             return Ok(alerts);
                         }
-                        address = next.to_string();
+                        address = next;
                     }
                     None => return Ok(alerts),
                 },
@@ -214,14 +193,7 @@ impl Github {
 
 #[cfg(test)]
 mod tests {
-    use super::{next_link, take_from_page, MAX_ALERTS, PER_PAGE};
-    use http::{HeaderMap, HeaderValue};
-
-    fn link_header(value: &'static str) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        headers.insert(http::header::LINK, HeaderValue::from_static(value));
-        headers
-    }
+    use super::{take_from_page, MAX_ALERTS, PER_PAGE};
 
     #[test]
     fn takes_whole_page_when_under_the_cap() {
@@ -258,26 +230,6 @@ mod tests {
     fn cap_and_page_size_match_github_limits() {
         assert_eq!(MAX_ALERTS, 2000);
         assert_eq!(PER_PAGE, 100);
-    }
-
-    #[test]
-    fn follows_the_next_relation_past_the_other_links() {
-        let headers = link_header(
-            "<https://api.github.com/repos/1/alerts?page=2>; rel=\"next\", <https://api.github.com/repos/1/alerts?page=9>; rel=\"last\"",
-        );
-        assert_eq!(
-            next_link(&headers),
-            Some("https://api.github.com/repos/1/alerts?page=2")
-        );
-    }
-
-    #[test]
-    fn stops_when_no_next_relation_is_advertised() {
-        let headers = link_header(
-            "<https://api.github.com/repos/1/alerts?page=1>; rel=\"first\", <https://api.github.com/repos/1/alerts?page=7>; rel=\"last\"",
-        );
-        assert_eq!(next_link(&headers), None);
-        assert_eq!(next_link(&HeaderMap::new()), None);
     }
 
     /// The runtime collects raw JSON so that fields we do not model survive the round trip

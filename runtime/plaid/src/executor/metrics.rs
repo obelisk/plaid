@@ -14,28 +14,24 @@ struct ModuleLabels<'a> {
     module: &'a str,
 }
 
-impl ModuleLabels<'_> {
+impl LabelSet<1> for ModuleLabels<'_> {
+    const NAMES: [&'static str; 1] = ["module"];
+
     fn values(&self) -> [&str; 1] {
         [self.module]
     }
-}
-
-impl LabelSet for ModuleLabels<'_> {
-    const NAMES: &'static [&'static str] = &["module"];
 }
 
 struct QueueLabels<'a> {
     queue: &'a str,
 }
 
-impl QueueLabels<'_> {
+impl LabelSet<1> for QueueLabels<'_> {
+    const NAMES: [&'static str; 1] = ["queue"];
+
     fn values(&self) -> [&str; 1] {
         [self.queue]
     }
-}
-
-impl LabelSet for QueueLabels<'_> {
-    const NAMES: &'static [&'static str] = &["queue"];
 }
 
 /// Metrics for per-module execution stats
@@ -53,7 +49,7 @@ impl ModuleExecutionMetrics {
                 "Percentage of a module's computation budget consumed per execution",
             )
             .buckets(vec![10.0, 25.0, 50.0, 75.0, 90.0, 95.0, 99.0, 100.0]),
-            ModuleLabels::NAMES,
+            &ModuleLabels::NAMES,
         )?;
 
         let execution_duration_seconds = HistogramVec::new(
@@ -61,7 +57,7 @@ impl ModuleExecutionMetrics {
                 "plaid_module_execution_duration_seconds",
                 "Wall-clock duration of a successful module execution",
             ),
-            ModuleLabels::NAMES,
+            &ModuleLabels::NAMES,
         )?;
 
         let module_failures = IntCounterVec::new(
@@ -69,7 +65,7 @@ impl ModuleExecutionMetrics {
                 "plaid_module_failures_total",
                 "Total number of module executions that returned a non-zero status",
             ),
-            ModuleLabels::NAMES,
+            &ModuleLabels::NAMES,
         )?;
 
         handle.register(Box::new(computation_percentage.clone()))?;
@@ -134,7 +130,7 @@ impl QueueMetrics {
                 "plaid_execution_queue_depth",
                 "Number of messages currently queued for execution",
             ),
-            QueueLabels::NAMES,
+            &QueueLabels::NAMES,
         )?;
 
         let capacity_percentage = GaugeVec::new(
@@ -142,7 +138,7 @@ impl QueueMetrics {
                 "plaid_execution_queue_capacity_percentage",
                 "Percentage of the execution queue's capacity currently in use",
             ),
-            QueueLabels::NAMES,
+            &QueueLabels::NAMES,
         )?;
 
         Ok(Self {
@@ -185,24 +181,7 @@ impl Collector for QueueMetrics {
 mod tests {
     use super::*;
     use crate::config::ExecutorConfig;
-    use crate::metrics::{label_pairs, MetricsHandle};
-
-    #[test]
-    fn every_label_set_pairs_its_names_with_values() {
-        let module = ModuleLabels {
-            module: "audit_log",
-        };
-        assert_eq!(
-            label_pairs(ModuleLabels::NAMES, &module.values()),
-            [("module", "audit_log")]
-        );
-
-        let queue = QueueLabels { queue: "general" };
-        assert_eq!(
-            label_pairs(QueueLabels::NAMES, &queue.values()),
-            [("queue", "general")]
-        );
-    }
+    use crate::metrics::MetricsHandle;
 
     #[test]
     fn records_module_execution_by_module() -> Result<(), Box<dyn std::error::Error>> {

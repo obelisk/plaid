@@ -476,14 +476,15 @@ plaid_github_api_requests_total{client="noauth",method="GET",outcome="success",r
 ```
 
 A token-backed client with a higher limit reports the same shape with its own
-`client` label. These series cover the module-facing GitHub API client only:
-requests made through `general.network.web_requests` or the audit-log data
-generator's own client do not appear in them.
+`client` label. The GitHub audit-log data generator also records these series
+under `client="gh_data_generator"`. Requests made through
+`general.network.web_requests` do not appear in them.
 
 The GitHub audit-log data generator records its own
-`plaid_github_logs_fetch_errors_total{reason,kind}` counter. `reason` is the
-failure stage. `kind` is `primary` or `secondary` when the failed response
-classified as a rate limit, and `none` otherwise.
+`plaid_github_logs_fetch_errors_total{client,reason,kind}` counter, with
+`client="gh_data_generator"`. `reason` is the failure stage. `kind` is `primary`
+or `secondary` when the failed response classified as a rate limit, and `none`
+otherwise.
 
 ## Webhook Reference
 

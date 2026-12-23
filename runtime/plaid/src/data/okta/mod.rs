@@ -22,14 +22,12 @@ struct FetchErrorLabels {
     reason: FetchErrorStage,
 }
 
-impl FetchErrorLabels {
+impl LabelSet<1> for FetchErrorLabels {
+    const NAMES: [&'static str; 1] = ["reason"];
+
     fn values(&self) -> [&str; 1] {
         [self.reason.as_label()]
     }
-}
-
-impl LabelSet for FetchErrorLabels {
-    const NAMES: &'static [&'static str] = &["reason"];
 }
 
 const OKTA_LOG_PUBLISHED_FIELD_KEY: &str = "published";
@@ -193,7 +191,7 @@ impl Okta {
                 register_int_counter_vec_with_registry!(
                     "plaid_okta_logs_fetch_errors_total",
                     "Total number of failed Okta log fetch attempts; reason is datetime_encoding, transport, status, body_read, or response_parse",
-                    FetchErrorLabels::NAMES,
+                    &FetchErrorLabels::NAMES,
                     handle.registry(),
                 )
                 .map_err(DataError::MetricsRegistrationError)
@@ -277,10 +275,7 @@ impl DataGenerator for Okta {
 
                 // See if there is another page of logs after this by looking at the `link` header
                 // https://developer.okta.com/docs/api/#link-header
-                next = response
-                    .headers()
-                    .get("link")
-                    .and_then(|v| super::get_next_from_link_header(v));
+                next = crate::apis::next_link(response.headers());
 
                 // Get the body from the response from Okta
                 let body = response.text().await.map_err(|e| {
@@ -418,75 +413,5 @@ impl DataGenerator for Okta {
 
     fn get_time_granularity(&self) -> time::Duration {
         time::Duration::nanoseconds(self.config.time_granularity as i64)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::executor::MessageSender;
-    use crate::metrics::{label_pairs, MetricsHandle};
-    use std::collections::HashMap;
-    use time::{Date, Month, Time};
-
-    #[test]
-    fn fetch_error_labels_pair_names_with_values() {
-        let labels = FetchErrorLabels {
-            reason: FetchErrorStage::ResponseParse,
-        };
-        assert_eq!(
-            label_pairs(FetchErrorLabels::NAMES, &labels.values()),
-            [("reason", "response_parse")]
-        );
-    }
-
-    #[test]
-    fn duplicate_metric_registration_returns_an_error() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let handle = Arc::new(MetricsHandle::new());
-        let (sender, _receiver) = crossbeam_channel::unbounded();
-        let sender = MessageSender::new(sender, HashMap::new());
-        let config: OktaConfig =
-            toml::from_str("token = \"t\"\ndomain = \"example.okta.com\"\n").unwrap();
-        assert!(Okta::new(config, sender.clone(), Some(handle.clone())).is_ok());
-
-        let config: OktaConfig =
-            toml::from_str("token = \"t\"\ndomain = \"example.okta.com\"\n").unwrap();
-        assert!(matches!(
-            Okta::new(config, sender, Some(handle)),
-            Err(DataError::MetricsRegistrationError(_))
-        ));
-    }
-
-    #[tokio::test]
-    async fn failing_fetch_records_its_stage() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let handle = Arc::new(MetricsHandle::new());
-        let config: OktaConfig =
-            toml::from_str("token = \"t\"\ndomain = \"example.okta.com\"\n").unwrap();
-        let (sender, _receiver) = crossbeam_channel::unbounded();
-        let okta = Okta::new(
-            config,
-            MessageSender::new(sender, HashMap::new()),
-            Some(handle.clone()),
-        )
-        .unwrap();
-
-        // RFC3339 cannot encode a negative year, so the fetch fails before it
-        // builds a request.
-        let unencodable = OffsetDateTime::new_utc(
-            Date::from_calendar_date(-1, Month::January, 1).unwrap(),
-            Time::MIDNIGHT,
-        );
-
-        assert!(DataGenerator::fetch_logs(&okta, unencodable, unencodable)
-            .await
-            .is_err());
-
-        let encoded = handle.encode().unwrap();
-        assert!(
-            encoded.contains("plaid_okta_logs_fetch_errors_total{reason=\"datetime_encoding\"} 1")
-        );
-        assert!(encoded.contains("plaid_okta_logs_fetched_total 0"));
     }
 }

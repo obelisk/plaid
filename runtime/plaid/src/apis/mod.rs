@@ -157,6 +157,68 @@ pub enum ApiError {
     CouldNotInstatiateRuntime(String),
 }
 
+/// The `next` URL advertised by an HTTP `Link` response header, if any.
+pub(crate) fn next_link(headers: &http::HeaderMap) -> Option<String> {
+    headers
+        .get_all(http::header::LINK)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find_map(next_link_in_value)
+}
+
+fn next_link_in_value(header: &str) -> Option<String> {
+    split_outside_quotes_and_angles(header, ',')
+        .into_iter()
+        .find_map(|entry| {
+            let after_open = entry.trim().strip_prefix('<')?;
+            let (url, params) = after_open.split_once('>')?;
+            let is_next = split_outside_quotes_and_angles(params, ';')
+                .into_iter()
+                .any(|param| {
+                    let Some((name, value)) = param.trim().split_once('=') else {
+                        return false;
+                    };
+                    name.trim().eq_ignore_ascii_case("rel")
+                        && value
+                            .trim()
+                            .trim_matches('"')
+                            .split_whitespace()
+                            .any(|relation| relation.eq_ignore_ascii_case("next"))
+                });
+            is_next.then(|| url.to_string())
+        })
+}
+
+fn split_outside_quotes_and_angles(input: &str, delimiter: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut in_angles = false;
+    let mut escaped = false;
+    for (index, character) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes && character == '\\' {
+            escaped = true;
+            continue;
+        }
+        match character {
+            '"' if !in_angles => in_quotes = !in_quotes,
+            '<' if !in_quotes => in_angles = true,
+            '>' if !in_quotes => in_angles = false,
+            _ if character == delimiter && !in_quotes && !in_angles => {
+                parts.push(&input[start..index]);
+                start = index + character.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&input[start..]);
+    parts
+}
+
 /// Map an HTTP status code to a coarse error class used as a metric label.
 fn classify_status_code(status: u16) -> &'static str {
     match status {
@@ -389,4 +451,42 @@ fn default_timeout_seconds() -> u64 {
 enum AccessScope {
     Read,
     Write,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_link;
+    use http::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn finds_the_next_link_across_headers_and_embedded_commas() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            http::header::LINK,
+            HeaderValue::from_static(
+                "<https://api.github.com/repos/o/r/alerts?page=1>; rel=\"prev\", \
+                 <https://api.github.com/repos/o/r/alerts?q=a,b&page=2>; title=\"one, two\"; rel=\"next\"",
+            ),
+        );
+        assert_eq!(
+            next_link(&headers).as_deref(),
+            Some("https://api.github.com/repos/o/r/alerts?q=a,b&page=2")
+        );
+
+        let mut multiple = HeaderMap::new();
+        multiple.append(
+            http::header::LINK,
+            HeaderValue::from_static("<https://example.test/logs?page=1>; rel=\"previous\""),
+        );
+        multiple.append(
+            http::header::LINK,
+            HeaderValue::from_static("<https://example.test/logs?page=3>; rel=\"next\""),
+        );
+        assert_eq!(
+            next_link(&multiple).as_deref(),
+            Some("https://example.test/logs?page=3")
+        );
+
+        assert_eq!(next_link(&HeaderMap::new()), None);
+    }
 }

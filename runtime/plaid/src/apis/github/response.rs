@@ -254,27 +254,33 @@ pub(crate) fn header_map(pairs: &[(&str, &str)]) -> HeaderMap {
 mod tests {
     use super::*;
 
-    fn observed(status: StatusCode, snapshot: RateLimitSnapshot, body: Option<&str>) -> Outcome {
-        classify(ApiKind::Rest, status, &snapshot, body)
+    fn snapshot(headers: &[(&str, &str)]) -> RateLimitSnapshot {
+        RateLimitSnapshot::from_headers(&header_map(headers))
     }
 
     #[test]
-    fn parses_rate_limit_headers() {
-        let full = RateLimitSnapshot::from_headers(&header_map(&[
+    fn classifies_github_responses() {
+        let full = snapshot(&[
             ("x-ratelimit-limit", "5000"),
             ("x-ratelimit-remaining", "4999"),
             ("x-ratelimit-used", "1"),
             ("x-ratelimit-reset", "1760000000"),
             ("x-ratelimit-resource", "core"),
-        ]));
-        assert_eq!(full.limit, Some(5000), "limit");
-        assert_eq!(full.remaining, Some(4999), "remaining");
-        assert_eq!(full.used, Some(1), "used");
-        assert_eq!(full.reset_timestamp_seconds, Some(1760000000), "reset");
-        assert_eq!(full.retry_after_seconds, None, "retry-after");
+        ]);
+        assert_eq!(
+            (
+                full.limit,
+                full.remaining,
+                full.used,
+                full.reset_timestamp_seconds,
+                full.retry_after_seconds
+            ),
+            (Some(5000), Some(4999), Some(1), Some(1760000000), None),
+            "parsed rate-limit headers"
+        );
         assert_eq!(full.resource, RateLimitResource::Core, "resource");
 
-        let empty = RateLimitSnapshot::from_headers(&HeaderMap::new());
+        let empty = snapshot(&[]);
         assert_eq!(
             (
                 empty.limit,
@@ -284,14 +290,14 @@ mod tests {
                 empty.retry_after_seconds
             ),
             (None, None, None, None, None),
-            "absent headers leave every value unset"
+            "absent headers"
         );
         assert_eq!(empty.resource, RateLimitResource::Unknown, "resource");
 
-        let malformed = RateLimitSnapshot::from_headers(&header_map(&[
+        let malformed = snapshot(&[
             ("x-ratelimit-reset", "not-a-number"),
             ("x-ratelimit-remaining", "42"),
-        ]));
+        ]);
         assert_eq!(
             malformed.reset_timestamp_seconds, None,
             "malformed reset is dropped"
@@ -299,249 +305,206 @@ mod tests {
         assert_eq!(
             malformed.remaining,
             Some(42),
-            "a malformed header does not suppress its siblings"
+            "a malformed header does not suppress siblings"
         );
 
-        let unmapped = RateLimitSnapshot::from_headers(&header_map(&[(
-            "x-ratelimit-resource",
-            "something_new",
-        )]));
+        let unmapped = snapshot(&[("x-ratelimit-resource", "something_new")]);
         assert_eq!(
             unmapped.resource,
             RateLimitResource::Other,
-            "an unmapped resource collapses to other"
-        );
-        assert_eq!(unmapped.resource.as_str(), "other", "resource label");
-    }
-
-    #[test]
-    fn classifies_rate_limited_responses() {
-        let empty = RateLimitSnapshot::from_headers(&HeaderMap::new());
-        let exhausted = RateLimitSnapshot {
-            remaining: Some(0),
-            ..empty.clone()
-        };
-        let retry_after = RateLimitSnapshot {
-            retry_after_seconds: Some(60),
-            ..empty.clone()
-        };
-        let paired = RateLimitSnapshot {
-            remaining: Some(0),
-            retry_after_seconds: Some(60),
-            ..empty.clone()
-        };
-
-        assert_eq!(
-            paired.classify(StatusCode::FORBIDDEN),
-            Some(RateLimitKind::Primary),
-            "an exhausted window wins over retry-after"
-        );
-        assert_eq!(
-            retry_after.classify(StatusCode::FORBIDDEN),
-            Some(RateLimitKind::Secondary),
-            "403 with retry-after"
-        );
-        assert_eq!(
-            retry_after.classify(StatusCode::TOO_MANY_REQUESTS),
-            Some(RateLimitKind::Secondary),
-            "429 with retry-after"
-        );
-        assert_eq!(
-            exhausted.classify(StatusCode::FORBIDDEN),
-            Some(RateLimitKind::Primary),
-            "403 with no remaining quota"
-        );
-        assert_eq!(
-            exhausted.classify(StatusCode::TOO_MANY_REQUESTS),
-            Some(RateLimitKind::Primary),
-            "429 with no remaining quota"
-        );
-        assert_eq!(
-            empty.classify(StatusCode::TOO_MANY_REQUESTS),
-            Some(RateLimitKind::Secondary),
-            "429 without headers"
-        );
-        assert_eq!(empty.classify(StatusCode::FORBIDDEN), None, "403");
-        assert_eq!(empty.classify(StatusCode::OK), None, "200");
-        assert_eq!(
-            empty.classify(StatusCode::INTERNAL_SERVER_ERROR),
-            None,
-            "500"
+            "unmapped resource"
         );
 
-        assert!(
-            reports_secondary_limit(
-                StatusCode::FORBIDDEN,
-                r#"{"message":"You have exceeded a secondary rate limit. Please wait a few minutes before you try again."}"#
-            ),
-            "403 whose body names a secondary limit"
-        );
-        assert!(
-            !reports_secondary_limit(
-                StatusCode::FORBIDDEN,
-                r#"{"message":"Resource not accessible by integration"}"#
-            ),
-            "403 without a rate-limit message"
-        );
-        assert!(
-            !reports_secondary_limit(StatusCode::OK, "secondary rate limit"),
-            "2xx"
-        );
-    }
-
-    #[test]
-    fn classifies_graphql_rate_limited_bodies() {
-        let empty = RateLimitSnapshot::from_headers(&HeaderMap::new());
-        let retry_after = RateLimitSnapshot {
-            retry_after_seconds: Some(60),
-            ..empty.clone()
-        };
-        let exhausted = RateLimitSnapshot {
-            remaining: Some(0),
-            ..empty.clone()
-        };
-        let paired = RateLimitSnapshot {
-            remaining: Some(0),
-            retry_after_seconds: Some(60),
-            ..empty.clone()
-        };
-
-        assert_eq!(
-            graphql_limit(&empty, r#"{"errors":[{"type":"RATE_LIMITED"}]}"#),
-            Some(RateLimitKind::Primary),
-            "RATE_LIMITED error"
-        );
-        assert_eq!(
-            graphql_limit(
-                &empty,
-                r#"{"data":null,"errors":[{"type":"FORBIDDEN"},{"type":"RATE_LIMITED"}]}"#
-            ),
-            Some(RateLimitKind::Primary),
-            "RATE_LIMITED beside another error"
-        );
-        assert_eq!(
-            graphql_limit(
-                &empty,
-                r#"{"errors":[{"type":"FORBIDDEN","message":"You have exceeded a secondary rate limit."}]}"#
-            ),
-            Some(RateLimitKind::Secondary),
-            "a secondary-limit message without the type"
-        );
-        assert_eq!(
-            graphql_limit(&retry_after, r#"{"errors":[{"type":"RATE_LIMITED"}]}"#),
-            Some(RateLimitKind::Secondary),
-            "RATE_LIMITED with retry-after"
-        );
-        assert_eq!(
-            graphql_limit(&exhausted, r#"{"errors":[{"type":"RATE_LIMITED"}]}"#),
-            Some(RateLimitKind::Primary),
-            "RATE_LIMITED with an exhausted window"
-        );
-        assert_eq!(
-            graphql_limit(&paired, r#"{"errors":[{"type":"RATE_LIMITED"}]}"#),
-            Some(RateLimitKind::Primary),
-            "an exhausted window wins over retry-after"
-        );
-        assert_eq!(
-            graphql_limit(
-                &paired,
-                r#"{"errors":[{"type":"FORBIDDEN","message":"You have exceeded a secondary rate limit."}]}"#
-            ),
-            Some(RateLimitKind::Primary),
-            "an exhausted window wins over a secondary message"
-        );
-        assert_eq!(
-            graphql_limit(&empty, r#"{"errors":[{"type":"FORBIDDEN"}]}"#),
-            None,
-            "other GraphQL error"
-        );
-        assert_eq!(
-            graphql_limit(&empty, r#"{"data":{"viewer":{"login":"octocat"}}}"#),
-            None,
-            "a successful GraphQL payload"
-        );
-        assert_eq!(
-            graphql_limit(&empty, "not json"),
-            None,
-            "a non-JSON body is not a limit"
-        );
-    }
-
-    #[test]
-    fn derives_outcomes() {
-        let full = RateLimitSnapshot::from_headers(&header_map(&[
-            ("x-ratelimit-limit", "5000"),
-            ("x-ratelimit-remaining", "4999"),
-            ("x-ratelimit-used", "1"),
-            ("x-ratelimit-reset", "1760000000"),
-            ("x-ratelimit-resource", "core"),
-        ]));
         let exhausted = RateLimitSnapshot {
             remaining: Some(0),
             ..full.clone()
         };
-        let named = r#"{"message":"You have exceeded a secondary rate limit. Please wait a few minutes before you try again."}"#;
+        let retry_after = RateLimitSnapshot {
+            retry_after_seconds: Some(60),
+            ..full.clone()
+        };
+        let paired = RateLimitSnapshot {
+            remaining: Some(0),
+            retry_after_seconds: Some(60),
+            ..full.clone()
+        };
+        let named_secondary = r#"{"message":"You have exceeded a secondary rate limit. Please wait a few minutes before you try again."}"#;
+        let graphql_secondary = r#"{"errors":[{"type":"FORBIDDEN","message":"You have exceeded a secondary rate limit."}]}"#;
+        let rate_limited_body = r#"{"errors":[{"type":"RATE_LIMITED"}]}"#;
 
-        assert_eq!(
-            observed(
+        let cases = [
+            (
+                "plain permission 403",
+                ApiKind::Rest,
                 StatusCode::FORBIDDEN,
-                full.clone(),
-                Some("permission denied")
-            ),
-            Outcome::ClientError,
-            "plain permission 403"
-        );
-        assert_eq!(
-            observed(StatusCode::FOUND, full.clone(), Some("")),
-            Outcome::Redirection,
-            "readable redirection"
-        );
-        assert_eq!(
-            observed(StatusCode::BAD_REQUEST, full.clone(), Some("")),
-            Outcome::ClientError,
-            "readable client error"
-        );
-        assert_eq!(
-            classify(
-                ApiKind::GraphQL,
-                StatusCode::OK,
                 &full,
-                Some(r#"{"data":{"viewer":{"login":"octocat"}}}"#)
+                Some("permission denied"),
+                Outcome::ClientError,
             ),
-            Outcome::Success,
-            "GraphQL 200 without a rate limit"
-        );
-        assert_eq!(
-            classify(
-                ApiKind::GraphQL,
-                StatusCode::OK,
+            (
+                "403 whose body names a secondary limit",
+                ApiKind::Rest,
+                StatusCode::FORBIDDEN,
                 &full,
-                Some(
-                    r#"{"errors":[{"type":"FORBIDDEN","message":"You have exceeded a secondary rate limit."}]}"#
-                )
+                Some(named_secondary),
+                Outcome::RateLimited(RateLimitKind::Secondary),
             ),
-            Outcome::RateLimited(RateLimitKind::Secondary),
-            "GraphQL 200 whose error message names a secondary limit"
-        );
-        assert_eq!(
-            classify(
-                ApiKind::GraphQL,
-                StatusCode::OK,
+            (
+                "403 with retry-after",
+                ApiKind::Rest,
+                StatusCode::FORBIDDEN,
+                &retry_after,
+                Some(""),
+                Outcome::RateLimited(RateLimitKind::Secondary),
+            ),
+            (
+                "429 without headers",
+                ApiKind::Rest,
+                StatusCode::TOO_MANY_REQUESTS,
+                &empty,
+                Some(""),
+                Outcome::RateLimited(RateLimitKind::Secondary),
+            ),
+            (
+                "403 with no remaining quota",
+                ApiKind::Rest,
+                StatusCode::FORBIDDEN,
                 &exhausted,
-                Some(r#"{"errors":[{"type":"RATE_LIMITED"}]}"#)
+                Some(""),
+                Outcome::RateLimited(RateLimitKind::Primary),
             ),
-            Outcome::RateLimited(RateLimitKind::Primary),
-            "GraphQL 200 with an exhausted window"
-        );
-        assert_eq!(
-            observed(StatusCode::INTERNAL_SERVER_ERROR, full, Some("boom")),
-            Outcome::ServerError,
-            "server error"
-        );
-        assert_eq!(
-            observed(StatusCode::FORBIDDEN, exhausted, Some(named)),
-            Outcome::RateLimited(RateLimitKind::Primary),
-            "header precedence keeps an exhausted window primary"
-        );
+            (
+                "429 with no remaining quota",
+                ApiKind::Rest,
+                StatusCode::TOO_MANY_REQUESTS,
+                &exhausted,
+                Some(""),
+                Outcome::RateLimited(RateLimitKind::Primary),
+            ),
+            (
+                "exhausted window wins over retry-after",
+                ApiKind::Rest,
+                StatusCode::FORBIDDEN,
+                &paired,
+                Some(named_secondary),
+                Outcome::RateLimited(RateLimitKind::Primary),
+            ),
+            (
+                "readable success",
+                ApiKind::Rest,
+                StatusCode::OK,
+                &full,
+                Some(""),
+                Outcome::Success,
+            ),
+            (
+                "readable redirection",
+                ApiKind::Rest,
+                StatusCode::FOUND,
+                &full,
+                Some(""),
+                Outcome::Redirection,
+            ),
+            (
+                "readable client error",
+                ApiKind::Rest,
+                StatusCode::BAD_REQUEST,
+                &full,
+                Some(""),
+                Outcome::ClientError,
+            ),
+            (
+                "server error",
+                ApiKind::Rest,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &full,
+                Some("boom"),
+                Outcome::ServerError,
+            ),
+            (
+                "unreadable client error",
+                ApiKind::Rest,
+                StatusCode::BAD_REQUEST,
+                &full,
+                None,
+                Outcome::ClientError,
+            ),
+            (
+                "unreadable success is not a success",
+                ApiKind::Rest,
+                StatusCode::OK,
+                &full,
+                None,
+                Outcome::Other,
+            ),
+            (
+                "GraphQL 200 without a rate limit",
+                ApiKind::GraphQL,
+                StatusCode::OK,
+                &full,
+                Some(r#"{"data":{"viewer":{"login":"octocat"}}}"#),
+                Outcome::Success,
+            ),
+            (
+                "GraphQL 200 with RATE_LIMITED",
+                ApiKind::GraphQL,
+                StatusCode::OK,
+                &empty,
+                Some(rate_limited_body),
+                Outcome::RateLimited(RateLimitKind::Primary),
+            ),
+            (
+                "GraphQL 200 with RATE_LIMITED and retry-after",
+                ApiKind::GraphQL,
+                StatusCode::OK,
+                &retry_after,
+                Some(rate_limited_body),
+                Outcome::RateLimited(RateLimitKind::Secondary),
+            ),
+            (
+                "GraphQL exhausted window wins over retry-after",
+                ApiKind::GraphQL,
+                StatusCode::OK,
+                &paired,
+                Some(rate_limited_body),
+                Outcome::RateLimited(RateLimitKind::Primary),
+            ),
+            (
+                "GraphQL 200 whose error message names a secondary limit",
+                ApiKind::GraphQL,
+                StatusCode::OK,
+                &full,
+                Some(graphql_secondary),
+                Outcome::RateLimited(RateLimitKind::Secondary),
+            ),
+            (
+                "GraphQL exhausted window wins over a secondary message",
+                ApiKind::GraphQL,
+                StatusCode::OK,
+                &paired,
+                Some(graphql_secondary),
+                Outcome::RateLimited(RateLimitKind::Primary),
+            ),
+            (
+                "GraphQL 200 with another error is a success",
+                ApiKind::GraphQL,
+                StatusCode::OK,
+                &empty,
+                Some(r#"{"errors":[{"type":"FORBIDDEN"}]}"#),
+                Outcome::Success,
+            ),
+            (
+                "GraphQL 200 with a non-JSON body is a success",
+                ApiKind::GraphQL,
+                StatusCode::OK,
+                &empty,
+                Some("not json"),
+                Outcome::Success,
+            ),
+        ];
+
+        for (name, api, status, snapshot, body, expected) in cases {
+            assert_eq!(classify(api, status, snapshot, body), expected, "{name}");
+        }
     }
 }

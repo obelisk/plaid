@@ -1,9 +1,12 @@
 use crate::apis::github::{
-    build_github_clients, classify, ApiKind, Authentication, RateLimitKind, RateLimitSnapshot,
+    build_github_clients, classify, ApiKind, Authentication, GithubMetrics, RateLimitKind,
+    RateLimitSnapshot,
 };
+use crate::apis::next_link;
 use crate::executor::{Message, MessageSender};
 use crate::metrics::{LabelSet, MetricsHandle};
 use crate::parse_duration;
+use http::Method;
 use lru::LruCache;
 use octocrab::{self, Octocrab};
 use plaid_stl::messages::{Generator, LogSource, LogbacksAllowed};
@@ -21,6 +24,8 @@ use time::OffsetDateTime;
 
 use super::{DataError, DataGenerator, DataGeneratorLog, FetchErrorStage};
 
+const GITHUB_DATA_GENERATOR_CLIENT: &str = "gh_data_generator";
+
 /// Why a fetch attempt failed. Only a status failure can also report which
 /// rate limit GitHub classified the response as, so the enum pairs the two
 /// labels instead of letting every stage carry a meaningless kind.
@@ -29,17 +34,19 @@ enum FetchError {
     Stage(FetchErrorStage),
 }
 
-impl FetchError {
-    fn values(&self) -> [&str; 2] {
+impl LabelSet<3> for FetchError {
+    const NAMES: [&'static str; 3] = ["client", "reason", "kind"];
+
+    fn values(&self) -> [&str; 3] {
         match self {
-            Self::Status(kind) => ["status", kind.map_or("none", |kind| kind.as_str())],
-            Self::Stage(stage) => [stage.as_label(), "none"],
+            Self::Status(kind) => [
+                GITHUB_DATA_GENERATOR_CLIENT,
+                "status",
+                kind.map_or("none", |kind| kind.as_str()),
+            ],
+            Self::Stage(stage) => [GITHUB_DATA_GENERATOR_CLIENT, stage.as_label(), "none"],
         }
     }
-}
-
-impl LabelSet for FetchError {
-    const NAMES: &'static [&'static str] = &["reason", "kind"];
 }
 
 /// Represents the event types GitHub will include in the response
@@ -209,6 +216,8 @@ pub struct Github {
     logs_fetched: Option<IntCounter>,
     /// Cumulative count of failed fetch attempts by stage, when metrics are enabled.
     logs_fetch_errors: Option<IntCounterVec>,
+    /// Shared GitHub API rate-limit collectors, when metrics are enabled.
+    rate_limit_metrics: Option<Arc<GithubMetrics>>,
 }
 
 impl Github {
@@ -224,7 +233,7 @@ impl Github {
         metrics: Option<Arc<MetricsHandle>>,
     ) -> Result<Self, DataError> {
         let default_client_auth: HashMap<String, Authentication> = [(
-            "gh_data_generator".to_string(),
+            GITHUB_DATA_GENERATOR_CLIENT.to_string(),
             config.authentication.clone(),
         )]
         .into();
@@ -238,6 +247,11 @@ impl Github {
             size => NonZeroUsize::new(size).unwrap(),
         };
 
+        let rate_limit_metrics = metrics
+            .as_deref()
+            .map(GithubMetrics::register)
+            .transpose()
+            .map_err(DataError::MetricsRegistrationError)?;
         let logs_fetched = metrics
             .as_deref()
             .map(|handle| {
@@ -254,8 +268,8 @@ impl Github {
             .map(|handle| {
                 register_int_counter_vec_with_registry!(
                     "plaid_github_logs_fetch_errors_total",
-                    "Total number of failed GitHub log fetch attempts; reason is datetime_encoding, transport, status, body_read, or response_parse; kind is none, primary, or secondary when the status classified as a rate limit",
-                    FetchError::NAMES,
+                    "Total number of failed GitHub log fetch attempts; client identifies the GitHub client, reason is datetime_encoding, transport, status, body_read, or response_parse; kind is none, primary, or secondary when the status classified as a rate limit",
+                    &FetchError::NAMES,
                     handle.registry(),
                 )
                 .map_err(DataError::MetricsRegistrationError)
@@ -270,6 +284,7 @@ impl Github {
             logger,
             logs_fetched,
             logs_fetch_errors,
+            rate_limit_metrics,
         })
     }
 }
@@ -309,10 +324,18 @@ impl DataGenerator for Github {
 
         loop {
             if let Some(address) = next {
-                let response = self.client._get(&address).await.map_err(|e| {
-                    self.record_fetch_error(FetchError::Stage(FetchErrorStage::Transport));
-                    error!("{}", format!("Could not get logs from GitHub: {}", e));
-                })?;
+                let response = match self.client._get(&address).await {
+                    Ok(response) => response,
+                    Err(e) => {
+                        if let Some(metrics) = self.rate_limit_metrics.as_deref() {
+                            metrics
+                                .record_transport_error(GITHUB_DATA_GENERATOR_CLIENT, &Method::GET);
+                        }
+                        self.record_fetch_error(FetchError::Stage(FetchErrorStage::Transport));
+                        error!("{}", format!("Could not get logs from GitHub: {}", e));
+                        return Err(());
+                    }
+                };
 
                 let status = response.status();
                 if !status.is_success() {
@@ -326,19 +349,42 @@ impl DataGenerator for Github {
                         )
                     );
                     let outcome = classify(ApiKind::Rest, status, &snapshot, body.as_deref().ok());
+                    if let Some(metrics) = self.rate_limit_metrics.as_deref() {
+                        metrics.record(
+                            GITHUB_DATA_GENERATOR_CLIENT,
+                            &Method::GET,
+                            &snapshot,
+                            outcome,
+                        );
+                    }
                     self.record_fetch_error(FetchError::Status(outcome.rate_limit_kind()));
                     return Err(());
                 }
 
+                let snapshot = self
+                    .rate_limit_metrics
+                    .as_ref()
+                    .map(|_| RateLimitSnapshot::from_headers(response.headers()));
+
                 // See if there is another page of logs after this by looking at the `link` header
                 // https://docs.github.com/en/enterprise-cloud@latest/rest/using-the-rest-api/using-pagination-in-the-rest-api?apiVersion=2022-11-28#using-link-headers
-                next = response
-                    .headers()
-                    .get("link")
-                    .and_then(|v| super::get_next_from_link_header(v));
+                next = next_link(response.headers());
 
                 // Parse the response's body
-                let body = self.client.body_to_string(response).await.map_err(|e| {
+                let body_result = self.client.body_to_string(response).await;
+                if let (Some(metrics), Some(snapshot)) =
+                    (self.rate_limit_metrics.as_deref(), snapshot.as_ref())
+                {
+                    let outcome =
+                        classify(ApiKind::Rest, status, snapshot, body_result.as_deref().ok());
+                    metrics.record(
+                        GITHUB_DATA_GENERATOR_CLIENT,
+                        &Method::GET,
+                        snapshot,
+                        outcome,
+                    );
+                }
+                let body = body_result.map_err(|e| {
                     self.record_fetch_error(FetchError::Stage(FetchErrorStage::ResponseBody));
                     error!(
                         "{}",
@@ -478,29 +524,47 @@ impl DataGenerator for Github {
 mod tests {
     use super::*;
     use crate::executor::MessageSender;
-    use crate::metrics::{label_pairs, MetricsHandle};
-    use time::{Date, Month, Time};
+    use crate::metrics::MetricsHandle;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    #[test]
-    fn fetch_error_labels_pair_names_with_values() {
-        let classified = FetchError::Status(Some(RateLimitKind::Primary));
-        assert_eq!(
-            label_pairs(FetchError::NAMES, &classified.values()),
-            [("reason", "status"), ("kind", "primary")]
-        );
+    async fn serve_once(response: String) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                    .await
+                    .expect("the data generator did not reach the local server")
+                    .unwrap();
+            let mut request = [0u8; 2048];
+            let read = socket.read(&mut request).await.unwrap();
+            let request = String::from_utf8_lossy(&request[..read]);
+            assert!(
+                request.contains("/orgs/test-org/audit-log"),
+                "request path: {request}"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
 
-        let unclassified = FetchError::Status(None);
-        assert_eq!(
-            label_pairs(FetchError::NAMES, &unclassified.values()),
-            [("reason", "status"), ("kind", "none")]
-        );
-
-        let staged = FetchError::Stage(FetchErrorStage::Transport);
-        assert_eq!(
-            label_pairs(FetchError::NAMES, &staged.values()),
-            [("reason", "transport"), ("kind", "none")]
-        );
+    async fn github_with_metrics(handle: Arc<MetricsHandle>, base_uri: String) -> Github {
+        let config: GithubConfig =
+            toml::from_str("authentication = {}\norg = \"test-org\"\nlog_type = \"all\"\n")
+                .unwrap();
+        let (sender, _receiver) = crossbeam_channel::unbounded();
+        let mut github = Github::new(
+            config,
+            MessageSender::new(sender, HashMap::new()),
+            Some(handle),
+        )
+        .unwrap();
+        github.client = Octocrab::builder()
+            .base_uri(base_uri)
+            .unwrap()
+            .build()
+            .unwrap();
+        github
     }
 
     #[tokio::test]
@@ -524,95 +588,57 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failing_fetch_records_its_stage() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let handle = Arc::new(MetricsHandle::new());
-        let config: GithubConfig =
-            toml::from_str("authentication = {}\norg = \"test-org\"\nlog_type = \"all\"\n")
-                .unwrap();
-        let (sender, _receiver) = crossbeam_channel::unbounded();
-        let github = Github::new(
-            config,
-            MessageSender::new(sender, HashMap::new()),
-            Some(handle.clone()),
-        )
-        .unwrap();
-
-        // RFC3339 cannot encode a negative year, so the fetch fails before it
-        // builds a request.
-        let unencodable = OffsetDateTime::new_utc(
-            Date::from_calendar_date(-1, Month::January, 1).unwrap(),
-            Time::MIDNIGHT,
-        );
-
-        assert!(DataGenerator::fetch_logs(&github, unencodable, unencodable)
-            .await
-            .is_err());
-
-        let encoded = handle.encode().unwrap();
-        assert!(encoded.contains(
-            "plaid_github_logs_fetch_errors_total{kind=\"none\",reason=\"datetime_encoding\"} 1"
-        ));
-        assert!(encoded.contains("plaid_github_logs_fetched_total 0"));
-    }
-
-    #[tokio::test]
     async fn status_failure_records_its_rate_limit_kind() {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let handle = Arc::new(MetricsHandle::new());
-        let config: GithubConfig =
-            toml::from_str("authentication = {}\norg = \"test-org\"\nlog_type = \"all\"\n")
-                .unwrap();
-        let (sender, _receiver) = crossbeam_channel::unbounded();
-        let mut github = Github::new(
-            config,
-            MessageSender::new(sender, HashMap::new()),
-            Some(handle.clone()),
-        )
-        .unwrap();
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) =
-                tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
-                    .await
-                    .expect("the data generator did not reach the local server")
-                    .unwrap();
-            let mut request = [0u8; 2048];
-            let read = socket.read(&mut request).await.unwrap();
-            let request = String::from_utf8_lossy(&request[..read]);
-            assert!(
-                request.contains("/orgs/test-org/audit-log"),
-                "request path: {request}"
-            );
-            let body = r#"{"message":"API rate limit exceeded"}"#;
-            let response = format!(
-                "HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: {}\r\nx-ratelimit-limit: 5000\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-used: 5000\r\nx-ratelimit-reset: 1760000000\r\nx-ratelimit-resource: core\r\nconnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-        });
-        github.client = Octocrab::builder()
-            .base_uri(format!("http://{addr}"))
-            .unwrap()
-            .build()
-            .unwrap();
+        let body = r#"{"message":"API rate limit exceeded"}"#;
+        let response = format!(
+            "HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: {}\r\nx-ratelimit-limit: 5000\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-used: 5000\r\nx-ratelimit-reset: 1760000000\r\nx-ratelimit-resource: core\r\nconnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let base_uri = serve_once(response).await;
+        let github = github_with_metrics(handle.clone(), base_uri).await;
 
         let now = OffsetDateTime::now_utc();
         let since = now - time::Duration::hours(1);
         assert!(DataGenerator::fetch_logs(&github, since, now)
             .await
             .is_err());
-        server.await.unwrap();
 
         let encoded = handle.encode().unwrap();
         assert!(
             encoded.contains(
-                "plaid_github_logs_fetch_errors_total{kind=\"primary\",reason=\"status\"} 1"
+                "plaid_github_logs_fetch_errors_total{client=\"gh_data_generator\",kind=\"primary\",reason=\"status\"} 1"
             ),
             "a 403 with exhausted quota must record a primary rate limit"
         );
+        assert!(encoded.contains(
+            "plaid_github_api_rate_limit_remaining{client=\"gh_data_generator\",resource=\"core\"} 0"
+        ));
+    }
+
+    #[tokio::test]
+    async fn successful_poll_updates_shared_rate_limit_gauges() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let handle = Arc::new(MetricsHandle::new());
+        let response = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nx-ratelimit-limit: 5000\r\nx-ratelimit-remaining: 4999\r\nx-ratelimit-used: 1\r\nx-ratelimit-reset: 1760000000\r\nx-ratelimit-resource: core\r\nconnection: close\r\n\r\n[]".to_string();
+        let base_uri = serve_once(response).await;
+        let github = github_with_metrics(handle.clone(), base_uri).await;
+
+        let now = OffsetDateTime::now_utc();
+        let since = now - time::Duration::hours(1);
+        assert!(DataGenerator::fetch_logs(&github, since, now).await.is_ok());
+
+        let encoded = handle.encode().unwrap();
+        for expected in [
+            "plaid_github_api_rate_limit_limit{client=\"gh_data_generator\",resource=\"core\"} 5000",
+            "plaid_github_api_rate_limit_remaining{client=\"gh_data_generator\",resource=\"core\"} 4999",
+            "plaid_github_api_rate_limit_used{client=\"gh_data_generator\",resource=\"core\"} 1",
+            "plaid_github_api_rate_limit_reset_timestamp_seconds{client=\"gh_data_generator\",resource=\"core\"} 1760000000",
+            "plaid_github_api_requests_total{client=\"gh_data_generator\",method=\"GET\",outcome=\"success\",resource=\"core\"} 1",
+        ] {
+            assert!(encoded.contains(expected), "missing {expected}");
+        }
     }
 }

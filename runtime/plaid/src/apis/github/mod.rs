@@ -28,7 +28,7 @@ use std::{collections::HashMap, fmt::Display, sync::Arc};
 use crate::{loader::PlaidModule, metrics::MetricsHandle};
 
 pub use metrics::GithubMetrics;
-pub(crate) use response::{classify, ApiKind, Outcome, RateLimitKind, RateLimitSnapshot};
+pub(crate) use response::{classify, ApiKind, RateLimitKind, RateLimitSnapshot};
 
 use super::ApiError;
 
@@ -142,8 +142,7 @@ impl Github {
         let metrics = metrics
             .map(GithubMetrics::register)
             .transpose()
-            .map_err(|e| ApiError::GitHubError(GitHubError::MetricsRegistration(e)))?
-            .map(Arc::new);
+            .map_err(|e| ApiError::GitHubError(GitHubError::MetricsRegistration(e)))?;
 
         Ok(Self {
             config,
@@ -154,58 +153,63 @@ impl Github {
         })
     }
 
-    /// Capture a response's rate-limit headers before the body is consumed and
-    /// count send failures. Recording waits for `finish` so the body can decide
-    /// whether a 2XX counts as `success`.
-    fn capture_response<B>(
+    /// Observe one request end to end when metrics are enabled: parse the
+    /// rate-limit headers before the body is consumed, read the body, then
+    /// classify and record the response. Send failures still record a transport
+    /// error.
+    async fn observe_request<R, E, F, Fut>(
         &self,
         client: &str,
         method: &Method,
-        request: octocrab::Result<http::Response<B>>,
-    ) -> Result<(StatusCode, RateLimitSnapshot, http::Response<B>), ApiError> {
-        match request {
-            Ok(response) => {
-                let snapshot = RateLimitSnapshot::from_headers(response.headers());
-                Ok((response.status(), snapshot, response))
+        api: ApiKind,
+        response: Result<R, E>,
+        read_body: F,
+    ) -> Result<(StatusCode, Result<String, ApiError>), E>
+    where
+        R: ObservedResponse,
+        F: FnOnce(R) -> Fut,
+        Fut: std::future::Future<Output = Result<String, ApiError>>,
+    {
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                if let Some(metrics) = self.metrics.as_deref() {
+                    metrics.record_transport_error(client, method);
+                }
+                return Err(error);
             }
-            Err(e) => {
-                self.record_transport_error(client, method);
-                Err(ApiError::GitHubError(GitHubError::ClientError(e)))
-            }
+        };
+        let status = response.observed_status();
+        let snapshot = self
+            .metrics
+            .as_deref()
+            .map(|_| RateLimitSnapshot::from_headers(response.observed_headers()));
+        let body = read_body(response).await;
+        if let (Some(metrics), Some(snapshot)) = (self.metrics.as_deref(), snapshot) {
+            let outcome = classify(api, status, &snapshot, body.as_deref().ok());
+            metrics.record(client, method, &snapshot, outcome);
         }
+        Ok((status, body))
     }
 
-    /// Record the captured response and hand the caller its usual status/body
-    /// pair.
-    fn finish(
+    async fn observe_octocrab_request<R, F, Fut>(
         &self,
-        client: &str,
+        client_id: &str,
         method: &Method,
-        status: StatusCode,
-        snapshot: &RateLimitSnapshot,
-        body: Result<String, ApiError>,
-    ) -> (u16, Result<String, ApiError>) {
-        let outcome = classify(ApiKind::Rest, status, snapshot, body.as_deref().ok());
-        self.record(client, method, snapshot, outcome);
-        (status.as_u16(), body)
-    }
-
-    fn record(
-        &self,
-        client: &str,
-        method: &Method,
-        snapshot: &RateLimitSnapshot,
-        outcome: Outcome,
-    ) {
-        if let Some(metrics) = self.metrics.as_deref() {
-            metrics.record(client, method, snapshot, outcome);
-        }
-    }
-
-    fn record_transport_error(&self, client: &str, method: &Method) {
-        if let Some(metrics) = self.metrics.as_deref() {
-            metrics.record_transport_error(client, method);
-        }
+        api: ApiKind,
+        response: octocrab::Result<R>,
+        read_body: F,
+    ) -> Result<(StatusCode, Result<String, ApiError>), ApiError>
+    where
+        R: ObservedResponse,
+        F: FnOnce(R) -> Fut,
+        Fut: std::future::Future<Output = octocrab::Result<String>>,
+    {
+        self.observe_request(client_id, method, api, response, |response| async move {
+            read_body(response).await.map_err(body_read_error)
+        })
+        .await
+        .map_err(|error| ApiError::GitHubError(GitHubError::ClientError(error)))
     }
 
     /// Build an `UnexpectedStatusCode` error that carries the failed request's URL and
@@ -252,8 +256,8 @@ impl Github {
         Ok((status, body))
     }
 
-    /// Make a GET request to the GitHub API using the GitHub app library. The response headers
-    /// are returned too, for endpoints that paginate on the `Link` header.
+    /// Make a GET request to the GitHub API using the GitHub app library. The next page URL from
+    /// the `Link` header, if any, is returned too for endpoints that paginate on it.
     /// Note - This function does not do any validation on the provided headers. That's because
     /// it's not exposed to the rules but only callable from within the runtime itself. Therefore
     /// we assume that all necessary validation has already been performed by the calling function.
@@ -263,7 +267,7 @@ impl Github {
         uri: String,
         headers: Option<HeaderMap>,
         module: Arc<PlaidModule>,
-    ) -> Result<(u16, Result<String, ApiError>, HeaderMap), ApiError> {
+    ) -> Result<(u16, Result<String, ApiError>, Option<String>), ApiError> {
         // We log the header names we are passing but not the values, in case they are sensitive.
         info!(
             "Making a get request to {uri} on behalf of {module}. Provided headers: {:?}",
@@ -285,16 +289,21 @@ impl Github {
             )))
         })?;
 
-        let request = client._get_with_headers(uri, headers).await;
-        let (status, snapshot, response) =
-            self.capture_response(&client_id, &Method::GET, request)?;
-        let response_headers = response.headers().clone();
-        let body = client
-            .body_to_string(response)
-            .await
-            .map_err(body_read_error);
-        let (status, body) = self.finish(&client_id, &Method::GET, status, &snapshot, body);
-        Ok((status, body, response_headers))
+        let response = client._get_with_headers(uri, headers).await;
+        let next = response
+            .as_ref()
+            .ok()
+            .and_then(|response| super::next_link(response.headers()));
+        let (status, body) = self
+            .observe_octocrab_request(
+                &client_id,
+                &Method::GET,
+                ApiKind::Rest,
+                response,
+                |response| client.body_to_string(response),
+            )
+            .await?;
+        Ok((status.as_u16(), body, next))
     }
 
     /// Make a generic post request to the GitHub API using the GitHub app library. This exists
@@ -384,13 +393,16 @@ impl Github {
             }
         };
 
-        let (status, snapshot, response) =
-            self.capture_response(&client_id, &Method::POST, response)?;
-        let body = client
-            .body_to_string(response)
-            .await
-            .map_err(body_read_error);
-        Ok(self.finish(&client_id, &Method::POST, status, &snapshot, body))
+        let (status, body) = self
+            .observe_octocrab_request(
+                &client_id,
+                &Method::POST,
+                ApiKind::Rest,
+                response,
+                |response| client.body_to_string(response),
+            )
+            .await?;
+        Ok((status.as_u16(), body))
     }
 
     /// Build an `Authorization: Bearer <JWT>` header for a GitHub App client identified by
@@ -443,14 +455,17 @@ impl Github {
             )))
         })?;
 
-        let request = client._put(uri, body).await;
-        let (status, snapshot, response) =
-            self.capture_response(&client_id, &Method::PUT, request)?;
-        let body = client
-            .body_to_string(response)
-            .await
-            .map_err(body_read_error);
-        Ok(self.finish(&client_id, &Method::PUT, status, &snapshot, body))
+        let response = client._put(uri, body).await;
+        let (status, body) = self
+            .observe_octocrab_request(
+                &client_id,
+                &Method::PUT,
+                ApiKind::Rest,
+                response,
+                |response| client.body_to_string(response),
+            )
+            .await?;
+        Ok((status.as_u16(), body))
     }
 
     /// Make a generic patch request to the GitHub API using the GitHub app library. This exists
@@ -474,14 +489,17 @@ impl Github {
             )))
         })?;
 
-        let request = client._patch(uri, body).await;
-        let (status, snapshot, response) =
-            self.capture_response(&client_id, &Method::PATCH, request)?;
-        let body = client
-            .body_to_string(response)
-            .await
-            .map_err(body_read_error);
-        Ok(self.finish(&client_id, &Method::PATCH, status, &snapshot, body))
+        let response = client._patch(uri, body).await;
+        let (status, body) = self
+            .observe_octocrab_request(
+                &client_id,
+                &Method::PATCH,
+                ApiKind::Rest,
+                response,
+                |response| client.body_to_string(response),
+            )
+            .await?;
+        Ok((status.as_u16(), body))
     }
 
     /// Make a generic delete request to the GitHub API using the GitHub app library. This exists
@@ -505,14 +523,17 @@ impl Github {
             )))
         })?;
 
-        let request = client._delete(uri, body).await;
-        let (status, snapshot, response) =
-            self.capture_response(&client_id, &Method::DELETE, request)?;
-        let body = client
-            .body_to_string(response)
-            .await
-            .map_err(body_read_error);
-        Ok(self.finish(&client_id, &Method::DELETE, status, &snapshot, body))
+        let response = client._delete(uri, body).await;
+        let (status, body) = self
+            .observe_octocrab_request(
+                &client_id,
+                &Method::DELETE,
+                ApiKind::Rest,
+                response,
+                |response| client.body_to_string(response),
+            )
+            .await?;
+        Ok((status.as_u16(), body))
     }
 
     /// Make a DELETE request to the GitHub API with a custom `Authorization: Bearer <token>`
@@ -541,27 +562,47 @@ impl Github {
             request = request.json(body);
         }
 
-        let response = match request.send().await {
-            Ok(response) => response,
-            Err(e) => {
-                self.record_transport_error(UNATTRIBUTED_CLIENT, &Method::DELETE);
-                return Err(ApiError::NetworkError(e));
-            }
-        };
-
-        let status = response.status();
-        let snapshot = RateLimitSnapshot::from_headers(response.headers());
-        let body = response
-            .text()
+        let response = request.send().await;
+        let (status, body) = self
+            .observe_request(
+                UNATTRIBUTED_CLIENT,
+                &Method::DELETE,
+                ApiKind::Rest,
+                response,
+                |response| async move {
+                    response.text().await.map_err(|e| {
+                        ApiError::GitHubError(GitHubError::GraphQLRequestError(e.to_string()))
+                    })
+                },
+            )
             .await
-            .map_err(|e| ApiError::GitHubError(GitHubError::GraphQLRequestError(e.to_string())));
-        Ok(self.finish(
-            UNATTRIBUTED_CLIENT,
-            &Method::DELETE,
-            status,
-            &snapshot,
-            body,
-        ))
+            .map_err(ApiError::NetworkError)?;
+        Ok((status.as_u16(), body))
+    }
+}
+
+trait ObservedResponse {
+    fn observed_status(&self) -> StatusCode;
+    fn observed_headers(&self) -> &HeaderMap;
+}
+
+impl<B> ObservedResponse for http::Response<B> {
+    fn observed_status(&self) -> StatusCode {
+        http::Response::status(self)
+    }
+
+    fn observed_headers(&self) -> &HeaderMap {
+        http::Response::headers(self)
+    }
+}
+
+impl ObservedResponse for reqwest::Response {
+    fn observed_status(&self) -> StatusCode {
+        reqwest::Response::status(self)
+    }
+
+    fn observed_headers(&self) -> &HeaderMap {
+        reqwest::Response::headers(self)
     }
 }
 
@@ -674,24 +715,6 @@ fn build_app_auth(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn test_config() -> GithubConfig {
-        GithubConfig {
-            authentication: HashMap::from([("test".to_string(), Authentication::NoAuth {})]),
-            graphql_queries: HashMap::new(),
-        }
-    }
-
-    #[tokio::test]
-    async fn with_metrics_registers_github_metrics_from_the_handle() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let handle = MetricsHandle::new();
-        assert!(Github::with_metrics(test_config(), Some(&handle)).is_ok());
-        assert!(matches!(
-            Github::with_metrics(test_config(), Some(&handle)),
-            Err(ApiError::GitHubError(GitHubError::MetricsRegistration(_)))
-        ));
-    }
 
     /// Unwrap an `UnexpectedStatusCode` into `(status, url, body)`.
     fn extract(error: ApiError) -> (u16, String, String) {

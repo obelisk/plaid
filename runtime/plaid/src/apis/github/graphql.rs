@@ -10,7 +10,7 @@ use crate::{
 
 use http::Method;
 
-use super::{body_read_error, classify, ApiKind, Github};
+use super::{ApiKind, Github};
 
 /// A GraphQL query ready to be executed.
 #[derive(Serialize)]
@@ -66,19 +66,19 @@ impl Github {
             )))
         })?;
 
-        let request = client._post(GITHUB_GQL_API, Some(&query)).await;
-        let (status, snapshot, response) =
-            self.capture_response(&client_id, &Method::POST, request)?;
-        let body = client.body_to_string(response).await;
+        let response = client._post(GITHUB_GQL_API, Some(&query)).await;
+        let (status, body) = self
+            .observe_octocrab_request(
+                &client_id,
+                &Method::POST,
+                ApiKind::GraphQL,
+                response,
+                |response| client.body_to_string(response),
+            )
+            .await?;
+        let body = body?;
 
-        if self.metrics.is_some() {
-            let outcome = classify(ApiKind::GraphQL, status, &snapshot, body.as_deref().ok());
-            self.record(&client_id, &Method::POST, &snapshot, outcome);
-        }
-
-        let body = body.map_err(body_read_error)?;
-
-        if status == 200 {
+        if status == http::StatusCode::OK {
             Ok(body)
         } else {
             Err(Self::unexpected_status(

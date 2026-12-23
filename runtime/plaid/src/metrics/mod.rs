@@ -1,5 +1,8 @@
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::string::FromUtf8Error;
+use std::sync::{Arc, Mutex};
 
 use prometheus::core::Collector;
 use prometheus::{Encoder, Registry, TextEncoder};
@@ -28,23 +31,9 @@ pub struct MetricsConfiguration {
     pub listen_address: SocketAddr,
 }
 
-pub(crate) trait LabelSet {
-    const NAMES: &'static [&'static str];
-}
-
-/// Zips each declared name with the value in the same slot, so a reordered
-/// `NAMES` or a swapped `values()` fails the caller's expected pairs.
-#[cfg(test)]
-pub(crate) fn label_pairs<'a>(
-    names: &'static [&'static str],
-    values: &'a [&'a str],
-) -> Vec<(&'static str, &'a str)> {
-    assert_eq!(
-        names.len(),
-        values.len(),
-        "label names and values differ in length"
-    );
-    names.iter().copied().zip(values.iter().copied()).collect()
+pub(crate) trait LabelSet<const N: usize> {
+    const NAMES: [&'static str; N];
+    fn values(&self) -> [&str; N];
 }
 
 /// A generic handle to the Prometheus metrics registry.
@@ -59,6 +48,7 @@ pub(crate) fn label_pairs<'a>(
 pub struct MetricsHandle {
     registry: Registry,
     encoder: TextEncoder,
+    shared: Mutex<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
 }
 
 impl MetricsHandle {
@@ -66,11 +56,34 @@ impl MetricsHandle {
         Self {
             registry: Registry::new(),
             encoder: TextEncoder::new(),
+            shared: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn register(&self, collector: Box<dyn Collector>) -> Result<(), prometheus::Error> {
         self.registry.register(collector)
+    }
+
+    /// Return the shared value for `T` on this handle, creating it once with
+    /// `create`. Components that update the same metric families obtain the
+    /// same collector handles instead of registering duplicate families.
+    pub(crate) fn shared<T, F>(&self, create: F) -> Result<Arc<T>, prometheus::Error>
+    where
+        T: Any + Send + Sync,
+        F: FnOnce(&Self) -> Result<T, prometheus::Error>,
+    {
+        let mut shared = self
+            .shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = shared.get(&TypeId::of::<T>()) {
+            if let Ok(existing) = existing.clone().downcast::<T>() {
+                return Ok(existing);
+            }
+        }
+        let value = Arc::new(create(self)?);
+        shared.insert(TypeId::of::<T>(), value.clone());
+        Ok(value)
     }
 
     pub fn encode(&self) -> Result<String, EncodeError> {
