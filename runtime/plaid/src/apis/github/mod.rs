@@ -6,16 +6,18 @@ mod enterprise;
 mod environments;
 mod graphql;
 mod members;
+pub(crate) mod metrics;
 mod pats;
 mod pull_requests;
 mod refs;
 mod repos;
+pub(crate) mod response;
 mod secrets;
 mod security_alerts;
 mod teams;
 mod validators;
 
-use http::{header::USER_AGENT, HeaderMap};
+use http::{header::USER_AGENT, HeaderMap, Method, StatusCode};
 use jsonwebtoken::EncodingKey;
 use octocrab::{auth::create_jwt, NoAuth, Octocrab};
 
@@ -23,9 +25,16 @@ use serde::{Deserialize, Serialize};
 
 use std::{collections::HashMap, fmt::Display, sync::Arc};
 
-use crate::loader::PlaidModule;
+use crate::{loader::PlaidModule, metrics::MetricsHandle};
+
+pub use metrics::GithubMetrics;
+pub(crate) use response::{classify, ApiKind, RateLimitKind, RateLimitSnapshot};
 
 use super::ApiError;
+
+/// The `client` label for requests made with a caller-supplied token, which no
+/// configured GitHub client owns.
+const UNATTRIBUTED_CLIENT: &str = "unattributed";
 
 /// Maximum number of characters of a GitHub response body to include in an error.
 ///
@@ -82,6 +91,8 @@ pub struct Github {
     app_auth: HashMap<String, AppAuth>,
     /// Validators used to check parameters passed by modules
     validators: HashMap<&'static str, regex::Regex>,
+    /// Rate-limit collectors, present only when the metrics endpoint is configured.
+    metrics: Option<Arc<GithubMetrics>>,
 }
 
 /// Minimal information needed to authenticate as a GitHub App via JWT.
@@ -91,9 +102,10 @@ pub struct AppAuth {
     pub key: EncodingKey,
 }
 
-/// All the errors that can be encountered while executing GitHub calls
+/// All the errors that can be encountered while initializing or executing GitHub calls
 #[derive(Debug)]
 pub enum GitHubError {
+    MetricsRegistration(prometheus::Error),
     GraphQLUnserializable,
     GraphQLQueryUnknown(String),
     GraphQLInvalidCharacters(String),
@@ -113,6 +125,13 @@ pub enum GitHubError {
 
 impl Github {
     pub fn new(config: GithubConfig) -> Result<Self, ApiError> {
+        Self::with_metrics(config, None)
+    }
+
+    pub(crate) fn with_metrics(
+        config: GithubConfig,
+        metrics: Option<&MetricsHandle>,
+    ) -> Result<Self, ApiError> {
         let clients = build_github_clients(&config.authentication)?;
         let app_auth = build_app_auth(&config.authentication)?;
 
@@ -120,12 +139,77 @@ impl Github {
         // any invalid regexes it will panic.
         let validators = validators::create_validators();
 
+        let metrics = metrics
+            .map(GithubMetrics::register)
+            .transpose()
+            .map_err(|e| ApiError::GitHubError(GitHubError::MetricsRegistration(e)))?;
+
         Ok(Self {
             config,
             clients,
             app_auth,
             validators,
+            metrics,
         })
+    }
+
+    /// Observe one request end to end when metrics are enabled: parse the
+    /// rate-limit headers before the body is consumed, read the body, then
+    /// classify and record the response. Send failures still record a transport
+    /// error.
+    async fn observe_request<R, E, F, Fut>(
+        &self,
+        client: &str,
+        method: &Method,
+        api: ApiKind,
+        response: Result<R, E>,
+        read_body: F,
+    ) -> Result<(StatusCode, Result<String, ApiError>), E>
+    where
+        R: ObservedResponse,
+        F: FnOnce(R) -> Fut,
+        Fut: std::future::Future<Output = Result<String, ApiError>>,
+    {
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                if let Some(metrics) = self.metrics.as_deref() {
+                    metrics.record_transport_error(client, method);
+                }
+                return Err(error);
+            }
+        };
+        let status = response.observed_status();
+        let snapshot = self
+            .metrics
+            .as_deref()
+            .map(|_| RateLimitSnapshot::from_headers(response.observed_headers()));
+        let body = read_body(response).await;
+        if let (Some(metrics), Some(snapshot)) = (self.metrics.as_deref(), snapshot) {
+            let outcome = classify(api, status, &snapshot, body.as_deref().ok());
+            metrics.record(client, method, &snapshot, outcome);
+        }
+        Ok((status, body))
+    }
+
+    async fn observe_octocrab_request<R, F, Fut>(
+        &self,
+        client_id: &str,
+        method: &Method,
+        api: ApiKind,
+        response: octocrab::Result<R>,
+        read_body: F,
+    ) -> Result<(StatusCode, Result<String, ApiError>), ApiError>
+    where
+        R: ObservedResponse,
+        F: FnOnce(R) -> Fut,
+        Fut: std::future::Future<Output = octocrab::Result<String>>,
+    {
+        self.observe_request(client_id, method, api, response, |response| async move {
+            read_body(response).await.map_err(body_read_error)
+        })
+        .await
+        .map_err(|error| ApiError::GitHubError(GitHubError::ClientError(error)))
     }
 
     /// Build an `UnexpectedStatusCode` error that carries the failed request's URL and
@@ -168,21 +252,22 @@ impl Github {
         uri: String,
         module: Arc<PlaidModule>,
     ) -> Result<(u16, Result<String, ApiError>), ApiError> {
-        self.make_get_request_with_headers(client_id, uri, None, module)
-            .await
+        let (status, body, _) = self.make_get_request(client_id, uri, None, module).await?;
+        Ok((status, body))
     }
 
-    /// Make a GET request with custom headers to the GitHub API using the GitHub app library.
+    /// Make a GET request to the GitHub API using the GitHub app library. The next page URL from
+    /// the `Link` header, if any, is returned too for endpoints that paginate on it.
     /// Note - This function does not do any validation on the provided headers. That's because
     /// it's not exposed to the rules but only callable from within the runtime itself. Therefore
     /// we assume that all necessary validation has already been performed by the calling function.
-    async fn make_get_request_with_headers(
+    async fn make_get_request(
         &self,
         client_id: impl Display,
         uri: String,
         headers: Option<HeaderMap>,
         module: Arc<PlaidModule>,
-    ) -> Result<(u16, Result<String, ApiError>), ApiError> {
+    ) -> Result<(u16, Result<String, ApiError>, Option<String>), ApiError> {
         // We log the header names we are passing but not the values, in case they are sensitive.
         info!(
             "Making a get request to {uri} on behalf of {module}. Provided headers: {:?}",
@@ -196,25 +281,29 @@ impl Github {
             }
         );
 
-        let client = self.clients.get(&client_id.to_string()).ok_or_else(|| {
+        let client_id = client_id.to_string();
+        let client = self.clients.get(&client_id).ok_or_else(|| {
             ApiError::GitHubError(GitHubError::InvalidInput(format!(
                 "Client ID not found: {}",
                 client_id
             )))
         })?;
 
-        let request = client._get_with_headers(uri, headers).await;
-
-        match request {
-            Ok(r) => {
-                let status = r.status().as_u16();
-                let body = client.body_to_string(r).await.map_err(|e| {
-                    ApiError::GitHubError(GitHubError::GraphQLRequestError(e.to_string()))
-                });
-                Ok((status, body))
-            }
-            Err(e) => Err(ApiError::GitHubError(GitHubError::ClientError(e))),
-        }
+        let response = client._get_with_headers(uri, headers).await;
+        let next = response
+            .as_ref()
+            .ok()
+            .and_then(|response| super::next_link(response.headers()));
+        let (status, body) = self
+            .observe_octocrab_request(
+                &client_id,
+                &Method::GET,
+                ApiKind::Rest,
+                response,
+                |response| client.body_to_string(response),
+            )
+            .await?;
+        Ok((status.as_u16(), body, next))
     }
 
     /// Make a generic post request to the GitHub API using the GitHub app library. This exists
@@ -289,9 +378,7 @@ impl Github {
             Some(headers) => {
                 let mut request = client
                     .build_request(
-                        http::Request::builder()
-                            .method(http::Method::POST)
-                            .uri(&uri),
+                        http::Request::builder().method(Method::POST).uri(&uri),
                         Some(&body),
                     )
                     .map_err(|e| ApiError::GitHubError(GitHubError::ClientError(e)))?;
@@ -306,16 +393,16 @@ impl Github {
             }
         };
 
-        match response {
-            Ok(r) => {
-                let status = r.status().as_u16();
-                let body = client.body_to_string(r).await.map_err(|e| {
-                    ApiError::GitHubError(GitHubError::GraphQLRequestError(e.to_string()))
-                });
-                Ok((status, body))
-            }
-            Err(e) => Err(ApiError::GitHubError(GitHubError::ClientError(e))),
-        }
+        let (status, body) = self
+            .observe_octocrab_request(
+                &client_id,
+                &Method::POST,
+                ApiKind::Rest,
+                response,
+                |response| client.body_to_string(response),
+            )
+            .await?;
+        Ok((status.as_u16(), body))
     }
 
     /// Build an `Authorization: Bearer <JWT>` header for a GitHub App client identified by
@@ -360,25 +447,25 @@ impl Github {
     ) -> Result<(u16, Result<String, ApiError>), ApiError> {
         info!("Making a put request to {uri} on behalf of {module}");
 
-        let client = self.clients.get(&client_id.to_string()).ok_or_else(|| {
+        let client_id = client_id.to_string();
+        let client = self.clients.get(&client_id).ok_or_else(|| {
             ApiError::GitHubError(GitHubError::InvalidInput(format!(
                 "Client ID not found: {}",
                 client_id
             )))
         })?;
 
-        let request = client._put(uri, body).await;
-
-        match request {
-            Ok(r) => {
-                let status = r.status().as_u16();
-                let body = client.body_to_string(r).await.map_err(|e| {
-                    ApiError::GitHubError(GitHubError::GraphQLRequestError(e.to_string()))
-                });
-                Ok((status, body))
-            }
-            Err(e) => Err(ApiError::GitHubError(GitHubError::ClientError(e))),
-        }
+        let response = client._put(uri, body).await;
+        let (status, body) = self
+            .observe_octocrab_request(
+                &client_id,
+                &Method::PUT,
+                ApiKind::Rest,
+                response,
+                |response| client.body_to_string(response),
+            )
+            .await?;
+        Ok((status.as_u16(), body))
     }
 
     /// Make a generic patch request to the GitHub API using the GitHub app library. This exists
@@ -394,25 +481,25 @@ impl Github {
     ) -> Result<(u16, Result<String, ApiError>), ApiError> {
         info!("Making a patch request to {uri} on behalf of {module}");
 
-        let client = self.clients.get(&client_id.to_string()).ok_or_else(|| {
+        let client_id = client_id.to_string();
+        let client = self.clients.get(&client_id).ok_or_else(|| {
             ApiError::GitHubError(GitHubError::InvalidInput(format!(
                 "Client ID not found: {}",
                 client_id
             )))
         })?;
 
-        let request = client._patch(uri, body).await;
-
-        match request {
-            Ok(r) => {
-                let status = r.status().as_u16();
-                let body = client.body_to_string(r).await.map_err(|e| {
-                    ApiError::GitHubError(GitHubError::GraphQLRequestError(e.to_string()))
-                });
-                Ok((status, body))
-            }
-            Err(e) => Err(ApiError::GitHubError(GitHubError::ClientError(e))),
-        }
+        let response = client._patch(uri, body).await;
+        let (status, body) = self
+            .observe_octocrab_request(
+                &client_id,
+                &Method::PATCH,
+                ApiKind::Rest,
+                response,
+                |response| client.body_to_string(response),
+            )
+            .await?;
+        Ok((status.as_u16(), body))
     }
 
     /// Make a generic delete request to the GitHub API using the GitHub app library. This exists
@@ -428,25 +515,25 @@ impl Github {
     ) -> Result<(u16, Result<String, ApiError>), ApiError> {
         info!("Making a delete request to {uri} on behalf of {module}");
 
-        let client = self.clients.get(&client_id.to_string()).ok_or_else(|| {
+        let client_id = client_id.to_string();
+        let client = self.clients.get(&client_id).ok_or_else(|| {
             ApiError::GitHubError(GitHubError::InvalidInput(format!(
                 "Client ID not found: {}",
                 client_id
             )))
         })?;
 
-        let request = client._delete(uri, body).await;
-
-        match request {
-            Ok(r) => {
-                let status = r.status().as_u16();
-                let body = client.body_to_string(r).await.map_err(|e| {
-                    ApiError::GitHubError(GitHubError::GraphQLRequestError(e.to_string()))
-                });
-                Ok((status, body))
-            }
-            Err(e) => Err(ApiError::GitHubError(GitHubError::ClientError(e))),
-        }
+        let response = client._delete(uri, body).await;
+        let (status, body) = self
+            .observe_octocrab_request(
+                &client_id,
+                &Method::DELETE,
+                ApiKind::Rest,
+                response,
+                |response| client.body_to_string(response),
+            )
+            .await?;
+        Ok((status.as_u16(), body))
     }
 
     /// Make a DELETE request to the GitHub API with a custom `Authorization: Bearer <token>`
@@ -475,18 +562,52 @@ impl Github {
             request = request.json(body);
         }
 
-        let response = request
-            .send()
+        let response = request.send().await;
+        let (status, body) = self
+            .observe_request(
+                UNATTRIBUTED_CLIENT,
+                &Method::DELETE,
+                ApiKind::Rest,
+                response,
+                |response| async move {
+                    response.text().await.map_err(|e| {
+                        ApiError::GitHubError(GitHubError::GraphQLRequestError(e.to_string()))
+                    })
+                },
+            )
             .await
-            .map_err(|e| ApiError::NetworkError(e))?;
-
-        let status = response.status().as_u16();
-        let body = response
-            .text()
-            .await
-            .map_err(|e| ApiError::GitHubError(GitHubError::GraphQLRequestError(e.to_string())));
-        Ok((status, body))
+            .map_err(ApiError::NetworkError)?;
+        Ok((status.as_u16(), body))
     }
+}
+
+trait ObservedResponse {
+    fn observed_status(&self) -> StatusCode;
+    fn observed_headers(&self) -> &HeaderMap;
+}
+
+impl<B> ObservedResponse for http::Response<B> {
+    fn observed_status(&self) -> StatusCode {
+        http::Response::status(self)
+    }
+
+    fn observed_headers(&self) -> &HeaderMap {
+        http::Response::headers(self)
+    }
+}
+
+impl ObservedResponse for reqwest::Response {
+    fn observed_status(&self) -> StatusCode {
+        reqwest::Response::status(self)
+    }
+
+    fn observed_headers(&self) -> &HeaderMap {
+        reqwest::Response::headers(self)
+    }
+}
+
+fn body_read_error(e: octocrab::Error) -> ApiError {
+    ApiError::GitHubError(GitHubError::GraphQLRequestError(e.to_string()))
 }
 
 /// Builds an instance of a Github API client
@@ -593,8 +714,7 @@ fn build_app_auth(
 
 #[cfg(test)]
 mod tests {
-    use super::{Github, MAX_ERROR_BODY_CHARS};
-    use crate::apis::{github::GitHubError, ApiError};
+    use super::*;
 
     /// Unwrap an `UnexpectedStatusCode` into `(status, url, body)`.
     fn extract(error: ApiError) -> (u16, String, String) {

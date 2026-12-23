@@ -67,6 +67,7 @@ pub struct Data {}
 pub enum DataError {
     StorageError(StorageError),
     ApiError(ApiError),
+    MetricsRegistrationError(prometheus::Error),
 }
 
 impl std::fmt::Display for DataError {
@@ -74,6 +75,9 @@ impl std::fmt::Display for DataError {
         match self {
             Self::StorageError(e) => write!(f, "DataError | StorageError: {}", e),
             Self::ApiError(e) => write!(f, "DataError | ApiError: {:?}", e),
+            Self::MetricsRegistrationError(e) => {
+                write!(f, "DataError | MetricsRegistrationError: {}", e)
+            }
         }
     }
 }
@@ -90,15 +94,13 @@ impl DataInternal {
     ) -> Result<Self, DataError> {
         let github = config
             .github
-            .map(|gh| {
-                github::Github::new(gh, logger.clone(), metrics.clone())
-                    .map_err(DataError::ApiError)
-            })
+            .map(|gh| github::Github::new(gh, logger.clone(), metrics.clone()))
             .transpose()?;
 
         let okta = config
             .okta
-            .map(|okta| okta::Okta::new(okta, logger.clone(), metrics.clone()));
+            .map(|okta| okta::Okta::new(okta, logger.clone(), metrics.clone()))
+            .transpose()?;
 
         let internal = internal::Internal::new(
             logger.clone(),
@@ -325,6 +327,35 @@ pub struct DataGeneratorLog {
     pub timestamp: OffsetDateTime,
     /// The payload for this log
     pub payload: Vec<u8>,
+}
+
+/// The stage of a log fetch that failed. Label values for
+/// `plaid_{github,okta}_logs_fetch_errors_total`; both generators fail in the
+/// same five ways, so the vocabulary is defined once, here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FetchErrorStage {
+    /// The `since` or `until` timestamp could not be formatted as RFC3339.
+    DateTimeEncoding,
+    /// The HTTP request could not be sent.
+    Transport,
+    /// The response status was not in the 2XX range.
+    ResponseStatus,
+    /// The response body could not be read.
+    ResponseBody,
+    /// The response body was not valid JSON.
+    ResponseParse,
+}
+
+impl FetchErrorStage {
+    pub(crate) fn as_label(self) -> &'static str {
+        match self {
+            Self::DateTimeEncoding => "datetime_encoding",
+            Self::Transport => "transport",
+            Self::ResponseStatus => "status",
+            Self::ResponseBody => "body_read",
+            Self::ResponseParse => "response_parse",
+        }
+    }
 }
 
 /// This is what data generators have in common
@@ -688,22 +719,4 @@ pub async fn get_and_process_dg_logs(
         // Wait for the specified period before making another request
         tokio::time::sleep(sleep_duration).await
     }
-}
-
-/// Parse the `link` header returned by GitHub or Okta and extract the URL for `next` page.
-/// More info: https://docs.github.com/en/enterprise-cloud@latest/rest/using-the-rest-api/using-pagination-in-the-rest-api?apiVersion=2022-11-28#using-link-headers
-/// https://developer.okta.com/docs/api/#link-header
-fn get_next_from_link_header(hv: &http::HeaderValue) -> Option<String> {
-    let header = hv.to_str().ok()?.to_string();
-    for part in header.split(',') {
-        let part = part.trim();
-        if part.ends_with("rel=\"next\"") {
-            if let Some(start) = part.find('<') {
-                if let Some(end) = part.find('>') {
-                    return Some(part[start + 1..end].to_string());
-                }
-            }
-        }
-    }
-    None
 }

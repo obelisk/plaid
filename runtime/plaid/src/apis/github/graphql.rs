@@ -8,7 +8,9 @@ use crate::{
     loader::PlaidModule,
 };
 
-use super::Github;
+use http::Method;
+
+use super::{ApiKind, Github};
 
 /// A GraphQL query ready to be executed.
 #[derive(Serialize)]
@@ -56,33 +58,34 @@ impl Github {
         query: T,
         _module: Arc<PlaidModule>,
     ) -> Result<String, ApiError> {
-        let client = self.clients.get(&client_id.to_string()).ok_or_else(|| {
+        let client_id = client_id.to_string();
+        let client = self.clients.get(&client_id).ok_or_else(|| {
             ApiError::GitHubError(GitHubError::InvalidInput(format!(
                 "Client ID not found: {}",
                 client_id
             )))
         })?;
 
-        let request = client._post(GITHUB_GQL_API, Some(&query)).await;
+        let response = client._post(GITHUB_GQL_API, Some(&query)).await;
+        let (status, body) = self
+            .observe_octocrab_request(
+                &client_id,
+                &Method::POST,
+                ApiKind::GraphQL,
+                response,
+                |response| client.body_to_string(response),
+            )
+            .await?;
+        let body = body?;
 
-        match request {
-            Ok(r) => {
-                let status = r.status();
-                let body = client.body_to_string(r).await.map_err(|e| {
-                    ApiError::GitHubError(GitHubError::GraphQLRequestError(e.to_string()))
-                })?;
-
-                if status == 200 {
-                    Ok(body)
-                } else {
-                    Err(Self::unexpected_status(
-                        status.as_u16(),
-                        GITHUB_GQL_API,
-                        &body,
-                    ))
-                }
-            }
-            Err(e) => Err(ApiError::GitHubError(GitHubError::ClientError(e))),
+        if status == http::StatusCode::OK {
+            Ok(body)
+        } else {
+            Err(Self::unexpected_status(
+                status.as_u16(),
+                GITHUB_GQL_API,
+                &body,
+            ))
         }
     }
 
